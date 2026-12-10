@@ -1,0 +1,71 @@
+name: Build ToolGram APK
+
+on:
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Runner disk is only ~14GB free; the 2-ABI native build needs more.
+      - name: Free up disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift \
+            /usr/local/lib/android/sdk/system-images \
+            /usr/local/lib/android/sdk/emulator || true
+          sudo docker image prune -af || true
+          sudo apt-get clean || true
+          df -h / | tail -1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Diagnostics
+        run: |
+          echo "=== runner ==="
+          nproc
+          free -h
+          df -h /
+
+      - name: Install Android SDK packages
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 build-tools;36.1.0 ndk;27.2.12479018'
+
+      # The repo pins Gradle 9.9.2 through its own wrapper (AGP 9.5.2 needs 9.x).
+      - name: Build afat debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_App:assembleAfatDebug --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.workers.max=2 > build.log 2>&1
+          rc=$?
+          echo "=== gradle exit=$rc ==="
+          tail -60 build.log
+          exit $rc
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToolGram-afat-debug-apk
+          path: TMessagesProj_App/build/outputs/apk/afat/debug/*.apk
+
+      - name: Upload build log (always, for diagnosis)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          if-no-files-found: ignore
+          path: build.log

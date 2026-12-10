@@ -1,0 +1,14 @@
+// TOOLGRAM: mirror all maven repos (google maven is unreachable from this network)
+def addMirrors = { repos ->
+    repos.maven { it.url = 'https://maven.aliyun.com/repository/google' }
+    repos.maven { it.url = 'https://maven.aliyun.com/repository/public' }
+    repos.maven { it.url = 'https://maven.aliyun.com/repository/gradle-plugin' }
+    repos.maven { it.url = 'https://maven.aliyun.com/repository/central' }
+}
+settingsEvaluated { settings ->
+    addMirrors(settings.dependencyResolutionManagement.repositories)
+}
+allprojects {
+    buildscript { addMirrors(repositories) }
+    addMirrors(repositories)
+}
