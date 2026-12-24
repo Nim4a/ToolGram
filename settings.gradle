@@ -1,4 +1,9 @@
 pluginManagement {
+    repositories {
+        gradlePluginPortal()
+        google()
+        mavenCentral()
+    }
     // media3 (TMessagesProj_Modules/media, Telegram's fork) is an included build since 1.11.
     includeBuild('TMessagesProj_Modules/media/build-logic-settings')
 }
@@ -20,6 +25,7 @@ project(':TMessagesProj_Modules:jlatexmath').projectDir = file('TMessagesProj_Mo
 
 dependencyResolutionManagement {
     repositories {
+        maven { url = uri("./Tools/maven") }
         google()
         mavenCentral()
     }

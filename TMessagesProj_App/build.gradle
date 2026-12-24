@@ -1,7 +1,9 @@
 apply plugin: 'com.android.application'
+apply plugin: 'com.chaquo.python'
 apply plugin: 'org.telegram.build-app-plugin'
 
 repositories {
+    maven { url = uri("$rootDir/Tools/maven") }
     mavenCentral()
     google()
 }
@@ -19,6 +21,11 @@ dependencies {
     implementation project(':TMessagesProj')
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
     implementation files('../TMessagesProj/libs/libgsaverification-client.aar')
+    // TOOLGRAM Music+: exteraHook (XposedBridge/LSPlant/ShadowHook) + hiddenapibypass
+    implementation 'com.exteragram.hook:hook-core:1.0.0'
+    implementation 'com.exteragram.hook.thirdparty:lsplant:6.4-extera.8'
+    implementation 'com.bytedance.android:shadowhook:2.0.1'
+    implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:6.1'
 }
 
 android {
@@ -63,6 +70,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts += ['**/libc++_shared.so', '**/libshadowhook.so']
         }
     }
 
@@ -148,10 +156,10 @@ android {
     defaultConfig.versionCode = Integer.parseInt(APP_VERSION_CODE)
 
     defaultConfig {
-        minSdk 23
+        minSdk 24
         targetSdk 36
         versionName APP_VERSION_NAME
-        ndkVersion "27.2.12479018"
+        ndkVersion "29.0.14206865"
 
         multiDexEnabled true
 
@@ -159,15 +167,22 @@ android {
 
         externalNativeBuild {
             cmake {
-                version '3.22.1'
-                arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23' // , '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
-                targets 'tmessages.49', 'twidget'
+                arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-24'
+                targets 'exterahook'
             }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
         }
     }
 
     buildFeatures {
         buildConfig = true
+        prefab = true
     }
     namespace 'org.telegram.messenger.regular'
 
@@ -179,6 +194,13 @@ android {
 // Version code digit by flavor and the variant filter are in TelegramBuildAppPlugin.
 telegramApp {
     apkName = "app.apk"
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.11"
+        buildPython("python3.11")
+    }
 }
 
 apply plugin: 'com.google.gms.google-services'

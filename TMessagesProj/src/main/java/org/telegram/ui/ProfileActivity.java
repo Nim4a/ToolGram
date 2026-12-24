@@ -621,6 +621,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     private final static int enable_no_forwards = 46;
     private final static int disable_no_forwards = 47;
     private final static int send_money = 48;
+    private final static int profile_menu_musicplus = 49;
 
     private Rect rect = new Rect();
 
@@ -3206,6 +3207,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     onGiftPermiumClicked();
                 } else if (id == send_money) {
                     presentFragment(new WalletSendEnterAmount(getMessagesController().getUser(userId)).setAllowOpenChat());
+                } else if (id == profile_menu_musicplus) {
+                    long did = getDialogId();
+                    TLRPC.User u = userId != 0 ? getMessagesController().getUser(userId) : null;
+                    org.toolgram.musicplus.MusicPlusBridge.onProfileMenuClick(ProfileActivity.this, did, userId, u);
                 } else if (id == channel_stories) {
                     Bundle args = new Bundle();
                     args.putInt("type", MediaActivity.TYPE_ARCHIVED_CHANNEL_STORIES);
@@ -13259,6 +13264,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
 
         if (userId != 0 && !isBot && !myProfile) {
             otherItem.addSubItem(report, R.drawable.msg_report, LocaleController.getString(R.string.ReportBot)).setColorKeys(Theme.key_text_RedRegular, Theme.key_text_RedRegular);
+        }
+
+        if (otherItem != null) {
+            otherItem.addSubItem(profile_menu_musicplus, R.drawable.files_music, "Music +");
         }
 
         if (selfUser && !myProfile) {

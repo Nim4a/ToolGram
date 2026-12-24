@@ -31,17 +31,22 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Diagnostics
         run: |
           echo "=== runner ==="
           nproc
           free -h
           df -h /
+          which python3.11 && python3.11 --version
 
       - name: Install Android SDK packages
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 build-tools;36.1.0 ndk;27.2.12479018'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 build-tools;36.1.0 ndk;27.2.12479018 ndk;29.0.14206865 cmake;3.22.1'
 
       # The repo pins Gradle 9.9.2 through its own wrapper (AGP 9.5.2 needs 9.x).
       - name: Build afat debug APK

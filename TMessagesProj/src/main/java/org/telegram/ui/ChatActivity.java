@@ -1302,6 +1302,7 @@ public class ChatActivity extends BaseFragment implements
     public final static int OPTION_SEND_MONEY = 117;
     public final static int OPTION_STOP_LIVE_LOCATION = 118;
     public final static int OPTION_GIFT_ONCHAIN_OFFER_DECLINE = 119;
+    public final static int OPTION_TOOLGRAM_MUSICPLUS = 120;
 
     private final static int[] allowedNotificationsDuringChatListAnimations = new int[]{
             NotificationCenter.messagesRead,
@@ -1732,6 +1733,7 @@ public class ChatActivity extends BaseFragment implements
 
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
+    private final static int chat_menu_musicplus = 76;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -4095,6 +4097,8 @@ public class ChatActivity extends BaseFragment implements
                     }
                 } else if (id == change_colors) {
                     showChatThemeBottomSheet();
+                } else if (id == chat_menu_musicplus) {
+                    org.toolgram.musicplus.MusicPlusBridge.onChatMenuClick(ChatActivity.this, dialog_id, getTopicId());
                 } else if (id == topic_close) {
                     if (forumTopic == null)
                         return;
@@ -4513,6 +4517,7 @@ public class ChatActivity extends BaseFragment implements
             if (themeDelegate.isThemeChangeAvailable(true)) {
                 headerItem.lazilyAddSubItem(change_colors, R.drawable.msg_background, LocaleController.getString(R.string.SetWallpapers));
             }
+            headerItem.lazilyAddSubItem(chat_menu_musicplus, R.drawable.files_music, "Music +");
             if (currentUser != null && currentUser.self && getDialogId() != UserObject.VERIFY) {
                 headerItem.lazilyAddSubItem(add_shortcut, R.drawable.msg_home, LocaleController.getString(R.string.AddShortcut));
             }
@@ -35998,6 +36003,10 @@ public class ChatActivity extends BaseFragment implements
             case OPTION_WELCOME_REVERT:
                 getMessagesController().revertWelcomeEphemeralMessage(selectedObject);
                 break;
+            case OPTION_TOOLGRAM_MUSICPLUS: {
+                org.toolgram.musicplus.MusicPlusBridge.onMessageMenuClick(ChatActivity.this, selectedObject, dialog_id);
+                break;
+            }
             case OPTION_SUGGESTION_ADD_OFFER:
             case OPTION_SUGGESTION_EDIT_PRICE: {
                 final MessageObject msg = selectedObjectGroup != null ? selectedObjectGroup.findPrimaryMessageObject() : selectedObject;
@@ -47881,6 +47890,12 @@ public class ChatActivity extends BaseFragment implements
             items.add(getString(R.string.WelcomeMessageRevert));
             options.add(OPTION_WELCOME_REVERT);
             icons.add(R.drawable.outline_revert_24);
+        }
+
+        if (selectedObject != null && selectedObject.isMusic()) {
+            items.add("Music +");
+            options.add(OPTION_TOOLGRAM_MUSICPLUS);
+            icons.add(R.drawable.files_music);
         }
     }
 
