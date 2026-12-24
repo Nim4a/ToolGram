@@ -58,6 +58,7 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.ToolGramLocalLimits;
 import org.telegram.messenger.R;
 import org.telegram.messenger.support.LongSparseIntArray;
 import org.telegram.tgnet.ConnectionsManager;
@@ -695,7 +696,7 @@ public class FilterCreateActivity extends BaseFragment {
                 }
             }
 
-            final int maxCount = getUserConfig().isPremium() ? getMessagesController().config.dialogFiltersChatsLimitPremium.get() : getMessagesController().config.dialogFiltersChatsLimitDefault.get();
+            final int maxCount = ToolGramLocalLimits.UNLIMITED; // TOOLGRAM: unlimited chats in shared folder
             if (peers.size() > maxCount) {
                 showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null));
                 return;
@@ -818,6 +819,13 @@ public class FilterCreateActivity extends BaseFragment {
             builder.setMessage(LocaleController.getString(R.string.FilterDeleteAlert));
             builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
             builder.setPositiveButton(LocaleController.getString(R.string.Delete), (dialog, which) -> {
+                if (ToolGramLocalLimits.isLocalFolder(currentAccount, filter.id)) {
+                    // TOOLGRAM: local-only folder does not exist on server — delete immediately
+                    getMessagesController().removeFilter(filter);
+                    getMessagesStorage().deleteDialogFilter(filter);
+                    finishFragment();
+                    return;
+                }
                 AlertDialog progressDialog = null;
                 if (getParentActivity() != null) {
                     progressDialog = new AlertDialog(getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
@@ -1115,10 +1123,16 @@ public class FilterCreateActivity extends BaseFragment {
         if (atBegin) {
             TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();
             ArrayList<MessagesController.DialogFilter> filters = fragment.getMessagesController().getDialogFilters();
+            int account = fragment.getCurrentAccount();
             for (int a = 0, N = filters.size(); a < N; a++) {
-                req.order.add(filters.get(a).id);
+                int id = filters.get(a).id;
+                if (!ToolGramLocalLimits.isLocalFolder(account, id)) {
+                    req.order.add(id);
+                }
             }
-            fragment.getConnectionsManager().sendRequest(req, null);
+            if (!req.order.isEmpty()) {
+                fragment.getConnectionsManager().sendRequest(req, null);
+            }
         }
         if (onFinish != null) {
             onFinish.run();
@@ -1129,6 +1143,17 @@ public class FilterCreateActivity extends BaseFragment {
         if (fragment == null || fragment.getParentActivity() == null) {
             return;
         }
+        final int account = fragment.getCurrentAccount();
+        // TOOLGRAM: persist local pins & alwaysShow for this folder so server limits/sync never drop them
+        ToolGramLocalLimits.saveLocalFilterPins(account, filter.id, newPinned);
+        ToolGramLocalLimits.saveLocalFilterAlwaysShow(account, filter.id, newAlwaysShow);
+
+        // TOOLGRAM: if this folder is already local-only, update locally without waiting on server
+        if (!creatingNew && ToolGramLocalLimits.isLocalFolder(account, filter.id)) {
+            processAddFilter(filter, newFilterFlags, newFilterName, newFilterNameEntities, newFilterNoanimate, newFilterColor, newAlwaysShow, newNeverShow, false, atBegin, hasUserChanged, resetUnreadCounter, fragment, onFinish);
+            return;
+        }
+
         AlertDialog progressDialog;
         if (progress) {
             progressDialog = new AlertDialog(fragment.getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
@@ -1228,6 +1253,21 @@ public class FilterCreateActivity extends BaseFragment {
             }
         }
         fragment.getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            // TOOLGRAM: if server rejects folder creation due to DIALOG_FILTERS_TOO_MUCH (or similar),
+            // mark folder as local-only so checkLoadedRemoteFilters will preserve it permanently.
+            if (error != null) {
+                if (creatingNew && ToolGramLocalLimits.isFolderLimitError(error.text)) {
+                    ToolGramLocalLimits.markLocalFolder(account, filter.id, true);
+                } else if (creatingNew && "DIALOG_FILTERS_TOO_MUCH".equals(error.text)) {
+                    ToolGramLocalLimits.markLocalFolder(account, filter.id, true);
+                } else if (!creatingNew && ToolGramLocalLimits.isFolderLimitError(error.text)) {
+                    // Existing server folder hit include/pin cap — local pins & alwaysShow are already persisted above.
+                    ToolGramLocalLimits.saveLocalFilterPins(account, filter.id, newPinned);
+                    ToolGramLocalLimits.saveLocalFilterAlwaysShow(account, filter.id, newAlwaysShow);
+                }
+            } else if (creatingNew) {
+                ToolGramLocalLimits.markLocalFolder(account, filter.id, false);
+            }
             if (progress) {
                 try {
                     if (progressDialog != null) {
@@ -2809,9 +2849,9 @@ public class FilterCreateActivity extends BaseFragment {
         } else if ("INVITE_SLUG_EXPIRED".equals(err.text)) {
             factory.createErrorBulletin(LocaleController.getString(R.string.NoFolderFound)).show();
         } else if ("FILTER_INCLUDE_TOO_MUCH".equals(err.text)) {
-            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, fragment.getCurrentAccount(), null).show();
+            // TOOLGRAM: chats-in-folder limit removed (kept locally, no limit sheet)
         } else if ("DIALOG_FILTERS_TOO_MUCH".equals(err.text)) {
-            new LimitReachedBottomSheet(fragment, fragment.getContext(), LimitReachedBottomSheet.TYPE_FOLDERS, fragment.getCurrentAccount(), null).show();
+            // TOOLGRAM: folder limit removed (folder kept locally, no limit sheet)
         } else {
             factory.createErrorBulletin(LocaleController.getString(R.string.UnknownError)).show();
         }

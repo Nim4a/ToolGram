@@ -126,6 +126,7 @@ import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.NotificationsController;
+import org.telegram.messenger.ToolGramLocalLimits;
 import org.telegram.messenger.R;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
@@ -1431,7 +1432,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                             viewPages[1].setTranslationX(dx - viewPages[0].getMeasuredWidth());
                         }
                         float scrollProgress = Math.abs(dx) / (float) viewPages[0].getMeasuredWidth();
-                        if (viewPages[1].isLocked && scrollProgress > 0.3f) {
+                        if (false && viewPages[1].isLocked && scrollProgress > 0.3f) { // TOOLGRAM: folders are never locked
                             dispatchTouchEvent(MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, 0, 0, 0));
                             filterTabsView.shakeLock(viewPages[1].selectedType);
                             AndroidUtilities.runOnUIThread(() -> {
@@ -3508,9 +3509,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                         builder.setMessage(LocaleController.getString(R.string.FilterDeleteAlert));
                         builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
                         builder.setPositiveButton(LocaleController.getString(R.string.Delete), (dialog2, which2) -> {
-                            TLRPC.TL_messages_updateDialogFilter req = new TLRPC.TL_messages_updateDialogFilter();
-                            req.id = dialogFilter.id;
-                            getConnectionsManager().sendRequest(req, null);
+                            if (!ToolGramLocalLimits.isLocalFolder(currentAccount, dialogFilter.id)) {
+                                TLRPC.TL_messages_updateDialogFilter req = new TLRPC.TL_messages_updateDialogFilter();
+                                req.id = dialogFilter.id;
+                                getConnectionsManager().sendRequest(req, null);
+                            }
                             getMessagesController().removeFilter(dialogFilter);
                             getMessagesStorage().deleteDialogFilter(dialogFilter);
                         });
@@ -3544,7 +3547,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     if (viewPages[0].selectedType == tab.id) {
                         return;
                     }
-                    if (tab.isLocked) {
+                    if (false && tab.isLocked) { // TOOLGRAM: folders are never locked
                         filterTabsView.shakeLock(tab.id);
                         showDialog(new LimitReachedBottomSheet(DialogsActivity.this, context, LimitReachedBottomSheet.TYPE_FOLDERS, currentAccount, null));
                         return;
@@ -3856,19 +3859,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     FiltersListBottomSheet sheet = new FiltersListBottomSheet(DialogsActivity.this, selectedDialogs);
                     sheet.setDelegate((filter, checked) -> {
                         ArrayList<Long> alwaysShow = FiltersListBottomSheet.getDialogsCount(DialogsActivity.this, filter, selectedDialogs, true, false);
-                        if (!checked) {
-                            int currentCount;
-                            if (filter != null) {
-                                currentCount = filter.alwaysShow.size();
-                            } else {
-                                currentCount = 0;
-                            }
-                            int totalCount = currentCount + alwaysShow.size();
-                            if ((totalCount > getMessagesController().config.dialogFiltersChatsLimitDefault.get() && !getUserConfig().isPremium()) || totalCount > getMessagesController().config.dialogFiltersChatsLimitPremium.get()) {
-                                showDialog(new LimitReachedBottomSheet(DialogsActivity.this, fragmentView.getContext(), LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null));
-                                return;
-                            }
-                        }
+                        // TOOLGRAM: unlimited chats inside folders (no TYPE_CHATS_IN_FOLDER cap)
                         if (filter != null) {
                             if (checked) {
                                 for (int a = 0; a < selectedDialogs.size(); a++) {
@@ -6771,7 +6762,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
 
         if (viewPages.length > 1) {
-            viewPages[1].isLocked = filter.locked;
+            viewPages[1].isLocked = false; // TOOLGRAM: folders are never locked
         }
 
         viewPages[a].dialogsAdapter.setDialogsType(viewPages[a].dialogsType);
@@ -8553,12 +8544,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 }
                 final boolean contains = folder.includesDialog(AccountInstance.getInstance(currentAccount), dialogId);
                 final ArrayList<Long> alwaysShow = FiltersListBottomSheet.getDialogsCount(DialogsActivity.this, folder, dialogIdArray, true, false);
-                if (!contains) {
-                    int currentCount = folder.alwaysShow.size();
-                    if (currentCount + alwaysShow.size() > 100) {
-                        continue;
-                    }
-                }
+                // TOOLGRAM: unlimited chats inside folders (removed hardcoded 100 cap)
                 ActionBarMenuSubItem folderItem = lastItem = new ActionBarMenuSubItem(getParentActivity(), 2, !backButtonAtTop && linearLayout.getChildCount() == 0, false, null);
                 folderItem.setChecked(contains);
                 CharSequence title = folder.name;
@@ -8706,8 +8692,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 }
             }
             int maxPinnedCount;
-            if (containsFilter && filter != null) {
-                maxPinnedCount = 100 - filter.alwaysShow.size();
+            if (containsFilter) {
+                // TOOLGRAM: remove hardcoded 100 - filter.alwaysShow.size() cap
+                maxPinnedCount = ToolGramLocalLimits.UNLIMITED;
             } else if (folderId != 0 || filter != null) {
                 if (getUserConfig().isPremium()) {
                     maxPinnedCount = getMessagesController().maxFolderPinnedDialogsCountPremium;
@@ -8721,7 +8708,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     maxPinnedCount = getMessagesController().config.maxPinnedDialogsCountDefault.get();
                 }
             }
-            hasPinAction[0] = !(newPinnedSecretCount + pinnedSecretCount > maxPinnedCount || newPinnedCount + pinnedCount - alreadyAdded > maxPinnedCount);
+            hasPinAction[0] = true;
         }
 
         if (hasPinAction[0]) {
@@ -9388,7 +9375,8 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             }
             int maxPinnedCount;
             if (containsFilter) {
-                maxPinnedCount = 100 - filter.alwaysShow.size();
+                // TOOLGRAM: remove hardcoded 100 - filter.alwaysShow.size() cap
+                maxPinnedCount = ToolGramLocalLimits.UNLIMITED;
             } else if (folderId != 0 || filter != null) {
                 if (UserConfig.getInstance(currentAccount).isPremium()) {
                     maxPinnedCount = getMessagesController().maxFolderPinnedDialogsCountPremium;
@@ -9398,7 +9386,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             } else {
                 maxPinnedCount = getUserConfig().isPremium() ? getMessagesController().config.dialogFiltersPinnedLimitPremium.get() : getMessagesController().config.dialogFiltersPinnedLimitDefault.get();
             }
-            if (newPinnedSecretCount + pinnedSecretCount > maxPinnedCount || newPinnedCount + pinnedCount - alreadyAdded > maxPinnedCount) {
+            if (false && (newPinnedSecretCount + pinnedSecretCount > maxPinnedCount || newPinnedCount + pinnedCount - alreadyAdded > maxPinnedCount)) {
                 if (folderId != 0 || filter != null) {
                     AlertsCreator.showSimpleAlert(DialogsActivity.this, LocaleController.formatString("PinFolderLimitReached", R.string.PinFolderLimitReached, LocaleController.formatPluralString("Chats", maxPinnedCount)));
                 } else {

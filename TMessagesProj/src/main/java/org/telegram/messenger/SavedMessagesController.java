@@ -275,6 +275,8 @@ public class SavedMessagesController {
                             dialogsCountHidden++;
                     }
                 }
+                applyLocalSavedPins(loadedDialogs);
+                applyLocalSavedPins(cachedDialogs);
                 dialogsEndReached = true;
                 dialogsCount = r.dialogs.size();
                 updateAllDialogs(true);
@@ -309,6 +311,8 @@ public class SavedMessagesController {
                             dialogsCountHidden++;
                     }
                 }
+                applyLocalSavedPins(loadedDialogs);
+                applyLocalSavedPins(cachedDialogs);
                 dialogsCount = r.count;
                 dialogsEndReached = getPinnedCount() + loadedDialogs.size() >= dialogsCount || r.dialogs.size() == 0;
                 updateAllDialogs(true);
@@ -665,7 +669,33 @@ public class SavedMessagesController {
         return true;
     }
 
+    private void applyLocalSavedPins(ArrayList<SavedDialog> dialogs) {
+        ArrayList<Long> localPins = ToolGramLocalLimits.getLocalSavedPins(currentAccount);
+        if (localPins.isEmpty() || dialogs == null || dialogs.isEmpty()) {
+            return;
+        }
+        int nextOrder = 0;
+        for (int i = 0; i < dialogs.size(); ++i) {
+            SavedDialog d = dialogs.get(i);
+            if (d.pinned && d.pinnedOrder != 999) {
+                nextOrder = Math.max(nextOrder, d.pinnedOrder + 1);
+            }
+        }
+        for (int i = 0; i < localPins.size(); ++i) {
+            long did = localPins.get(i);
+            for (int j = 0; j < dialogs.size(); ++j) {
+                SavedDialog d = dialogs.get(j);
+                if (d.dialogId == did && !d.pinned) {
+                    d.pinned = true;
+                    d.pinnedOrder = nextOrder++;
+                    break;
+                }
+            }
+        }
+    }
+
     private void updatePinnedOrderToServer(ArrayList<Long> newOrder) {
+        ToolGramLocalLimits.saveLocalSavedPins(currentAccount, newOrder);
         final boolean updateLoaded = updatePinnedOrder(loadedDialogs, newOrder);
         final boolean updateCached = updatePinnedOrder(cachedDialogs, newOrder);
         if (updateLoaded || updateCached) {
@@ -707,6 +737,13 @@ public class SavedMessagesController {
                     continue;
                 }
                 newOrder.add(DialogObject.getPeerDialogId(((TLRPC.TL_dialogPeer) dialogPeer).peer));
+            }
+            ArrayList<Long> localSavedPins = ToolGramLocalLimits.getLocalSavedPins(currentAccount);
+            for (int i = 0; i < localSavedPins.size(); ++i) {
+                long localDid = localSavedPins.get(i);
+                if (!newOrder.contains(localDid)) {
+                    newOrder.add(localDid);
+                }
             }
             final boolean updateLoaded = updatePinnedOrder(loadedDialogs, newOrder);
             final boolean updateCached = updatePinnedOrder(cachedDialogs, newOrder);

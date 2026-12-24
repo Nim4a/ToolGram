@@ -713,23 +713,13 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void lockFiltersInternal() {
+        // TOOLGRAM: never lock any dialog folders
         boolean changed = false;
-        if (!getUserConfig().isPremium() && dialogFilters.size() - 1 > config.dialogFiltersLimitDefault.get()) {
-            int n = dialogFilters.size() - 1 - config.dialogFiltersLimitDefault.get();
-            ArrayList<DialogFilter> filtersSortedById = new ArrayList<>(dialogFilters);
-            Collections.reverse(filtersSortedById);
-            for (int i = 0; i < filtersSortedById.size(); i++) {
-                if (i < n) {
-                    if (!filtersSortedById.get(i).locked) {
-                        changed = true;
-                    }
-                    filtersSortedById.get(i).locked = true;
-                } else {
-                    if (filtersSortedById.get(i).locked) {
-                        changed = true;
-                    }
-                    filtersSortedById.get(i).locked = false;
-                }
+        for (int i = 0; i < dialogFilters.size(); i++) {
+            DialogFilter filter = dialogFilters.get(i);
+            if (filter != null && filter.locked) {
+                filter.locked = false;
+                changed = true;
             }
         }
         if (changed) {
@@ -1643,8 +1633,9 @@ public class MessagesController extends BaseController implements NotificationCe
         callConnectTimeout = mainPreferences.getInt("callConnectTimeout", 30000);
         callPacketTimeout = mainPreferences.getInt("callPacketTimeout", 10000);
         updateCheckDelay = mainPreferences.getInt("updateCheckDelay", 24 * 60 * 60);
-        maxFolderPinnedDialogsCountDefault = mainPreferences.getInt("maxFolderPinnedDialogsCountDefault", 100);
-        maxFolderPinnedDialogsCountPremium = mainPreferences.getInt("maxFolderPinnedDialogsCountPremium", 100);
+        // TOOLGRAM: unlimited pinned dialogs in archive/folders
+        maxFolderPinnedDialogsCountDefault = ToolGramLocalLimits.UNLIMITED;
+        maxFolderPinnedDialogsCountPremium = ToolGramLocalLimits.UNLIMITED;
         maxMessageLength = mainPreferences.getInt("maxMessageLength", 4096);
         maxCaptionLength = mainPreferences.getInt("maxCaptionLength", 1024);
         mapProvider = mainPreferences.getInt("mapProvider", 0);
@@ -2527,6 +2518,7 @@ public class MessagesController extends BaseController implements NotificationCe
     public void removeFilter(DialogFilter filter) {
         dialogFilters.remove(filter);
         dialogFiltersById.remove(filter.id);
+        ToolGramLocalLimits.removeLocalFolderData(currentAccount, filter.id);
         if (unreadOnlyFilterIds.remove(filter.id)) {
             saveUnreadOnlyFilters();
         }
@@ -4389,6 +4381,7 @@ public class MessagesController extends BaseController implements NotificationCe
         getColorPalette().cleanup();
         getTranslateController().cleanup();
         getSavedMessagesController().cleanup();
+        ToolGramLocalLimits.clearAccount(currentAccount);
         GramWallet.cleanup(currentAccount);
         org.telegram.ui.Wallet.GramWalletStaking.cleanup(currentAccount);
         if (storiesController != null) {
@@ -11789,6 +11782,10 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                     ArrayList<MessageObject> newMsgs = new_dialogMessage.get(value.id);
                     if (currentDialog == null) {
+                        if (!isCacheLoad && !value.pinned && ToolGramLocalLimits.isLocalPinned(currentAccount, value.folder_id, value.id)) {
+                            value.pinned = true;
+                            value.pinnedNum = Math.max(1, ToolGramLocalLimits.getLocalPinnedNum(currentAccount, value.folder_id, value.id));
+                        }
                         added = true;
                         dialogs_dict.put(key, value);
                         dialogMessage.put(key, newMsgs);
@@ -11809,6 +11806,12 @@ public class MessagesController extends BaseController implements NotificationCe
                     } else {
                         if (!isCacheLoad) {
                             currentDialog.notify_settings = value.notify_settings;
+                        }
+                        if (!isCacheLoad && !value.pinned && ToolGramLocalLimits.isLocalPinned(currentAccount, value.folder_id, value.id)) {
+                            value.pinned = true;
+                            value.pinnedNum = currentDialog.pinned && currentDialog.pinnedNum > 0
+                                    ? currentDialog.pinnedNum
+                                    : Math.max(1, ToolGramLocalLimits.getLocalPinnedNum(currentAccount, value.folder_id, value.id));
                         }
                         currentDialog.pinned = value.pinned;
                         currentDialog.pinnedNum = value.pinnedNum;
@@ -15435,6 +15438,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
             }
             getMessagesStorage().setDialogsPinned(dids, pinned);
+            ToolGramLocalLimits.saveLocalPinnedOrder(currentAccount, folderId, dids, pinned);
 
             NativeByteBuffer data = null;
             try {
@@ -15532,6 +15536,10 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         }
         getMessagesStorage().setDialogPinned(dialogId, dialog.pinnedNum);
+        // TOOLGRAM: persist local pin state when user explicitly pins/unpins (taskId != -1)
+        if (taskId != -1) {
+            ToolGramLocalLimits.setLocalPinned(currentAccount, folderId, dialogId, pin, dialog.pinnedNum);
+        }
         return true;
     }
 
@@ -15646,6 +15654,14 @@ public class MessagesController extends BaseController implements NotificationCe
 
                     ArrayList<TLRPC.Dialog> dialogs = getDialogs(folderId);
 
+                    // TOOLGRAM: preserve locally pinned dialogs that exceed server pin cap
+                    java.util.LinkedHashMap<Long, Integer> localPinnedMap = ToolGramLocalLimits.getLocalPinnedMap(currentAccount, folderId);
+                    java.util.HashSet<Long> remotePinnedSet = new java.util.HashSet<>();
+                    for (int a = 0, N = newPinnedDialogs.size(); a < N; a++) {
+                        remotePinnedSet.add(newPinnedDialogs.get(a).id);
+                    }
+                    ArrayList<TLRPC.Dialog> localOnlyPinned = new ArrayList<>();
+
                     int pinnedNum = firstIsFolder ? 1 : 0;
                     for (int a = 0; a < dialogs.size(); a++) {
                         TLRPC.Dialog dialog = dialogs.get(a);
@@ -15668,10 +15684,32 @@ public class MessagesController extends BaseController implements NotificationCe
                             continue;
                         }
                         maxPinnedNum = Math.max(dialog.pinnedNum, maxPinnedNum);
+                        if (!remotePinnedSet.contains(dialog.id) && localPinnedMap.containsKey(dialog.id)) {
+                            localOnlyPinned.add(dialog);
+                            pinnedNum++;
+                            continue;
+                        }
                         dialog.pinned = false;
                         dialog.pinnedNum = 0;
                         changed = true;
                         pinnedNum++;
+                    }
+                    // Also restore any local pinned dialog currently in dialogs_dict not in newPinnedDialogs
+                    if (!localPinnedMap.isEmpty()) {
+                        for (Long localDid : localPinnedMap.keySet()) {
+                            if (remotePinnedSet.contains(localDid)) {
+                                continue;
+                            }
+                            TLRPC.Dialog localDialog = dialogs_dict.get(localDid);
+                            if (localDialog != null && localDialog.folder_id == folderId && !localOnlyPinned.contains(localDialog)) {
+                                localOnlyPinned.add(localDialog);
+                            }
+                        }
+                        for (int a = 0; a < localOnlyPinned.size(); a++) {
+                            TLRPC.Dialog ld = localOnlyPinned.get(a);
+                            ld.pinned = true;
+                            newPinnedDialogs.add(ld);
+                        }
                     }
 
                     ArrayList<Long> pinnedDialogs = new ArrayList<>();
@@ -18256,7 +18294,9 @@ public class MessagesController extends BaseController implements NotificationCe
                         } else {
                             did = 0;
                         }
-                        if (!pinDialog(did, update.pinned, null, -1)) {
+                        if (!update.pinned && ToolGramLocalLimits.isLocalPinned(currentAccount, update.folder_id, did)) {
+                            // TOOLGRAM: keep local-only pin even if server unpin arrives
+                        } else if (!pinDialog(did, update.pinned, null, -1)) {
                             getUserConfig().setPinnedDialogsLoaded(update.folder_id, false);
                             getUserConfig().saveConfig(false);
                             loadPinnedDialogs(update.folder_id, did, null);

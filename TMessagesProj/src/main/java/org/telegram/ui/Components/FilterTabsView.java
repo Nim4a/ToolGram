@@ -1413,7 +1413,7 @@ public class FilterTabsView extends FrameLayout {
 
         Tab tab = new Tab(id, text(text, entities), noanimate);
         tab.isDefault = isDefault;
-        tab.isLocked = isLocked;
+        tab.isLocked = false; // TOOLGRAM: folders are never locked
         allTabsWidth += tab.getWidth(true) + dp(TAB_PADDING_WIDTH);
         tabs.add(tab);
     }
@@ -1432,7 +1432,7 @@ public class FilterTabsView extends FrameLayout {
 
         Tab tab = new Tab(id, text, noanimate);
         tab.isDefault = isDefault;
-        tab.isLocked = isLocked;
+        tab.isLocked = false; // TOOLGRAM: folders are never locked
         allTabsWidth += tab.getWidth(true) + dp(TAB_PADDING_WIDTH);
         tabs.add(tab);
     }
@@ -1854,13 +1854,15 @@ public class FilterTabsView extends FrameLayout {
                 MessagesController.DialogFilter filter = filters.get(a);
                 if (filter.isDefault()) {
                     req.order.add(0);
-                } else {
+                } else if (!org.telegram.messenger.ToolGramLocalLimits.isLocalFolder(UserConfig.selectedAccount, filter.id)) {
                     req.order.add(filter.id);
                 }
             }
             MessagesController.getInstance(UserConfig.selectedAccount).lockFiltersInternal();
-            ConnectionsManager.getInstance(UserConfig.selectedAccount).sendRequest(req, (response, error) -> {
-            });
+            if (!req.order.isEmpty()) {
+                ConnectionsManager.getInstance(UserConfig.selectedAccount).sendRequest(req, (response, error) -> {
+                });
+            }
             orderChanged = false;
         }
     }

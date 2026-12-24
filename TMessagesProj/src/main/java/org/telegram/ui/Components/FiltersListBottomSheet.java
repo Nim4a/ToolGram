@@ -408,9 +408,7 @@ public class FiltersListBottomSheet extends BottomSheet implements NotificationC
         @Override
         public int getItemCount() {
             int count = dialogFilters.size();
-            if (count < 10) {
-                count++;
-            }
+            count++; // TOOLGRAM: unlimited folders - always show "Create new filter" row
             return count;
         }
 

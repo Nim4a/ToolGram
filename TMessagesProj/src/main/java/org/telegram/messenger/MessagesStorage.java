@@ -4065,9 +4065,15 @@ public class MessagesStorage extends BaseController {
         storageQueue.postRunnable(() -> {
             try {
                 SparseArray<MessagesController.DialogFilter> filtersToDelete = new SparseArray<>();
+                ArrayList<Integer> localFolderIdsInOrder = new ArrayList<>();
                 for (int a = 0, N = dialogFilters.size(); a < N; a++) {
                     MessagesController.DialogFilter filter = dialogFilters.get(a);
-                    filtersToDelete.put(filter.id, filter);
+                    // TOOLGRAM: preserve local-only folders across remote filter syncs
+                    if (ToolGramLocalLimits.isLocalFolder(currentAccount, filter.id)) {
+                        localFolderIdsInOrder.add(filter.id);
+                    } else {
+                        filtersToDelete.put(filter.id, filter);
+                    }
                 }
                 ArrayList<Integer> filtersOrder = new ArrayList<>();
 
@@ -4219,6 +4225,21 @@ public class MessagesStorage extends BaseController {
                                 filter.pinnedDialogs.put(entry.getValue(), filter.pinnedDialogs.size());
                             }
                         }
+                        // TOOLGRAM: restore locally pinned dialogs inside this folder that exceed server cap
+                        LinkedHashMap<Long, Integer> localFilterPins = ToolGramLocalLimits.getLocalFilterPins(currentAccount, filter.id);
+                        if (!localFilterPins.isEmpty()) {
+                            for (Map.Entry<Long, Integer> entry : localFilterPins.entrySet()) {
+                                long localDid = entry.getKey();
+                                if (filter.pinnedDialogs.indexOfKey(localDid) < 0) {
+                                    filter.pinnedDialogs.put(localDid, filter.pinnedDialogs.size());
+                                    existingIds.remove(localDid);
+                                    existingDialogsIds.remove(localDid);
+                                    if (!dialogsToLoadMap.containsKey(localDid)) {
+                                        dialogsToLoad.add(localDid);
+                                    }
+                                }
+                            }
+                        }
 
                         for (int c = 0; c < 2; c++) {
                             ArrayList<Long> fromArray = toPeerIds(c == 0 ? newFilter.include_peers : newFilter.exclude_peers);
@@ -4231,6 +4252,21 @@ public class MessagesStorage extends BaseController {
                                     fromArray.remove(pinnedArray.get(i));
                                 }
                                 fromArray.addAll(0, pinnedArray);
+                                // TOOLGRAM: preserve extra local alwaysShow & local pinned peers in this folder
+                                if (!localFilterPins.isEmpty()) {
+                                    for (Long localDid : localFilterPins.keySet()) {
+                                        if (!fromArray.contains(localDid)) {
+                                            fromArray.add(localDid);
+                                        }
+                                    }
+                                }
+                                ArrayList<Long> localAlways = ToolGramLocalLimits.getLocalFilterAlwaysShow(currentAccount, filter.id);
+                                for (int i = 0; i < localAlways.size(); ++i) {
+                                    Long localDid = localAlways.get(i);
+                                    if (!fromArray.contains(localDid)) {
+                                        fromArray.add(localDid);
+                                    }
+                                }
                             }
 
                             final int fromArrayCount = fromArray.size();
@@ -4333,6 +4369,13 @@ public class MessagesStorage extends BaseController {
                 } else {
                     dialogs = new TLRPC.TL_messages_dialogs();
                 }
+                // TOOLGRAM: keep local-only folders in filtersOrder so their order is never -1
+                for (int a = 0; a < localFolderIdsInOrder.size(); a++) {
+                    Integer localId = localFolderIdsInOrder.get(a);
+                    if (!filtersOrder.contains(localId)) {
+                        filtersOrder.add(localId);
+                    }
+                }
                 ArrayList<TLRPC.User> users = new ArrayList<>();
                 if (!usersToLoad.isEmpty()) {
                     getUsersInternal(usersToLoad, users);
@@ -4422,6 +4465,7 @@ public class MessagesStorage extends BaseController {
 
     private void deleteDialogFilterInternal(MessagesController.DialogFilter filter) {
         try {
+            ToolGramLocalLimits.removeLocalFolderData(currentAccount, filter.id); // TOOLGRAM: drop local folder pins/alwaysShow too
             dialogFilters.remove(filter);
             dialogFiltersMap.remove(filter.id);
             database.executeFast("DELETE FROM dialog_filter WHERE id = " + filter.id).stepThis().dispose();
@@ -18560,9 +18604,17 @@ public class MessagesStorage extends BaseController {
                         cursor = database.queryFinalized("SELECT pinned FROM dialogs WHERE did = " + dialog.id);
                         if (cursor.next()) {
                             exists = true;
+                            int dbPinned = cursor.intValue(0);
                             if (dialog.pinned) {
-                                dialog.pinnedNum = cursor.intValue(0);
+                                dialog.pinnedNum = dbPinned;
+                            } else if (ToolGramLocalLimits.isLocalPinned(currentAccount, dialog.folder_id, dialog.id)) {
+                                // TOOLGRAM: keep local-only pin intact during dialog sync
+                                dialog.pinned = true;
+                                dialog.pinnedNum = dbPinned > 0 ? dbPinned : Math.max(1, ToolGramLocalLimits.getLocalPinnedNum(currentAccount, dialog.folder_id, dialog.id));
                             }
+                        } else if (!dialog.pinned && ToolGramLocalLimits.isLocalPinned(currentAccount, dialog.folder_id, dialog.id)) {
+                            dialog.pinned = true;
+                            dialog.pinnedNum = Math.max(1, ToolGramLocalLimits.getLocalPinnedNum(currentAccount, dialog.folder_id, dialog.id));
                         }
                         cursor.dispose();
                         cursor = null;
@@ -18697,6 +18749,12 @@ public class MessagesStorage extends BaseController {
                     state_dialogs.bindInteger(8, dialog.unread_mentions_count);
                     state_dialogs.bindInteger(9, dialog.pts);
                     state_dialogs.bindInteger(10, 0);
+                    if (!dialog.pinned && ToolGramLocalLimits.isLocalPinned(currentAccount, dialog.folder_id, dialog.id)) {
+                        dialog.pinned = true;
+                        if (dialog.pinnedNum <= 0) {
+                            dialog.pinnedNum = Math.max(1, ToolGramLocalLimits.getLocalPinnedNum(currentAccount, dialog.folder_id, dialog.id));
+                        }
+                    }
                     state_dialogs.bindInteger(11, dialog.pinnedNum);
                     int flags = 0;
                     if (dialog.unread_mark) {
@@ -18965,7 +19023,21 @@ public class MessagesStorage extends BaseController {
             SQLitePreparedStatement state = null;
             try {
                 ArrayList<Long> unpinnedDialogs = new ArrayList<>();
-                cursor = database.queryFinalized(String.format(Locale.US, "SELECT did, folder_id FROM dialogs WHERE pinned > 0 AND did NOT IN (%s)", TextUtils.join(",", dids)));
+                // TOOLGRAM: never unpin locally pinned dialogs in this folder
+                ArrayList<Long> protectedDids = new ArrayList<>();
+                if (dids != null) {
+                    protectedDids.addAll(dids);
+                }
+                LinkedHashMap<Long, Integer> localPinned = ToolGramLocalLimits.getLocalPinnedMap(currentAccount, folderId);
+                for (Long localDid : localPinned.keySet()) {
+                    if (!protectedDids.contains(localDid)) {
+                        protectedDids.add(localDid);
+                    }
+                }
+                String query = protectedDids.isEmpty()
+                        ? "SELECT did, folder_id FROM dialogs WHERE pinned > 0"
+                        : String.format(Locale.US, "SELECT did, folder_id FROM dialogs WHERE pinned > 0 AND did NOT IN (%s)", TextUtils.join(",", protectedDids));
+                cursor = database.queryFinalized(query);
                 while (cursor.next()) {
                     long did = cursor.longValue(0);
                     int fid = cursor.intValue(1);

@@ -759,7 +759,7 @@ frameLayout.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT
     }
 
     private int getMaxChats() {
-        return getUserConfig().isPremium() ? getMessagesController().config.dialogFiltersChatsLimitPremium.get() : getMessagesController().config.dialogFiltersChatsLimitDefault.get();
+        return org.telegram.messenger.ToolGramLocalLimits.UNLIMITED; // TOOLGRAM: unlimited chats in shared folder
     }
 
     private void deselectAll(FolderBottomSheet.HeaderCell headerCell, boolean deselect) {
