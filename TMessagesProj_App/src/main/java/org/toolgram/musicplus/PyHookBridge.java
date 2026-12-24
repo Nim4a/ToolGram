@@ -50,7 +50,7 @@ public final class PyHookBridge {
         }
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        public void beforeHookedMethod(MethodHookParam param) {
             if (!active || beforeFn == null) return;
             try {
                 beforeFn.call(param);
@@ -62,7 +62,7 @@ public final class PyHookBridge {
         }
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        public void afterHookedMethod(MethodHookParam param) {
             if (!active || afterFn == null) return;
             try {
                 afterFn.call(param);
