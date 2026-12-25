@@ -63,13 +63,60 @@ def find_main_tabs():
     return None
 
 
+def _str_res_id(ctx, name):
+    res = 0
+    with tolerated():
+        res = int(ctx.getResources().getIdentifier(name, "string", ctx.getPackageName()))
+    if res == 0:
+        with tolerated():
+            res = int(getattr(jclass("org.telegram.messenger.R$string"), name))
+    return res
+
+
+def _str_text(ctx, name):
+    rid = _str_res_id(ctx, name)
+    with tolerated():
+        LC = jclass("org.telegram.messenger.LocaleController")
+        val = str(LC.getString(name, jint(rid)))
+        if val and not val.startswith("LOC_ERR:"):
+            return val
+    if rid:
+        with tolerated():
+            return str(ctx.getString(rid))
+    return ""
+
+
+def _bool_field(act, name):
+    with tolerated():
+        v = reflect.field(act, name)
+        if v is not None:
+            return bool(v)
+    return None
+
+
+def _news_tab_on(act):
+    try:
+        return bool(reflect.invoke(act, "isFeedTabEnabled"))
+    except Exception:
+        pass
+    return _bool_field(act, "newsTabShown")
+
+
+def _calls_tab_on(act):
+    return _bool_field(act, "callsTabShown")
+
+
 def host_feed_tab_on():
     act = find_main_tabs()
     if act is not None:
-        try:
-            _LAST_FEED[0] = bool(reflect.invoke(act, "isFeedTabEnabled"))
-        except Exception:
-            pass
+        v = _news_tab_on(act)
+        if v is not None:
+            _LAST_FEED[0] = bool(v)
+            return _LAST_FEED[0]
+    with tolerated():
+        UC = jclass("org.telegram.messenger.UserConfig")
+        MC = jclass("org.telegram.messenger.MessagesController")
+        _LAST_FEED[0] = bool(MC.getInstance(int(UC.selectedAccount)).newsFeedAllowed())
     return _LAST_FEED[0]
 
 
@@ -80,7 +127,10 @@ def host_has_slot(act=None):
     try:
         return bool(reflect.invoke(act, "hasContactsOrFeedTab"))
     except Exception:
-        return None
+        pass
+    if _news_tab_on(act) is not None or _has_method(act, "positionNewsOrContacts"):
+        return True
+    return None
 
 
 def make_preview_tab(ctx, rp, anim_name, label, selected=False):
@@ -90,7 +140,7 @@ def make_preview_tab(ctx, rp, anim_name, label, selected=False):
     anim = amap.get(anim_name)
     if anim is None:
         return None
-    res = int(ctx.getResources().getIdentifier("MainTabsChats", "string", ctx.getPackageName()))
+    res = _str_res_id(ctx, "MainTabsChats")
     GTV = jclass(_GTV_CLASS)
     main = GTV.createMainTab(ctx, rp, anim, res)
     view = main
@@ -144,7 +194,7 @@ def _set_avatar(biv, user):
 def make_preview_avatar(ctx, rp, label):
     GTV = jclass(_GTV_CLASS)
     account, user = _current_user()
-    res = int(ctx.getResources().getIdentifier("MainTabsChats", "string", ctx.getPackageName()))
+    res = _str_res_id(ctx, "MainTabsChats")
     nav_first = True
     with tolerated():
         nav_first = bool(reflect.field(list(find_main_tabs().tabs)[0], "mainNavigationTab"))
@@ -204,7 +254,17 @@ class _Entry:
 
 def _has_method(obj_or_cls, name):
     with tolerated():
-        c = obj_or_cls if hasattr(obj_or_cls, "getDeclaredMethods") else obj_or_cls.getClass()
+        c = None
+        if hasattr(obj_or_cls, "getDeclaredMethods"):
+            c = obj_or_cls
+        else:
+            for attr in ("class_", "__javaclass__"):
+                val = getattr(obj_or_cls, attr, None)
+                if val is not None and hasattr(val, "getDeclaredMethods"):
+                    c = val
+                    break
+            if c is None and hasattr(obj_or_cls, "getClass"):
+                c = obj_or_cls.getClass()
         while c is not None:
             for m in c.getDeclaredMethods():
                 if str(m.getName()) == name:
@@ -354,9 +414,7 @@ class _TabInjector:
                 anim = list(amap.values())[0]
             if anim is None:
                 raise RuntimeError("no tab icons available in this build")
-        res = int(ctx.getResources().getIdentifier("MainTabsChats", "string", ctx.getPackageName()))
-        if res == 0:
-            res = int(getattr(jclass("org.telegram.messenger.R$string"), "MainTabsChats"))
+        res = _str_res_id(ctx, "MainTabsChats")
         try:
             rp = act.getResourceProvider()
         except Exception:
@@ -600,6 +658,8 @@ class _TabInjector:
         self._hook(mt, "createBaseFragmentAt", 1, H(before=self._h_create))
         if self.mode == "replace":
             self._hook(mt, "checkContactsTabBadge", 0, H(before=lambda p: p.setResult(None)))
+            if _has_method(mt, "checkUi_optionalTabsVisible"):
+                self._hook(mt, "checkUi_optionalTabsVisible", 1, H(after=lambda p: self._schedule_resync(50)))
             seen = set()
             with tolerated():
                 for m in mt.getDeclaredMethods():
@@ -1053,6 +1113,12 @@ class _TabInjector:
             self._hook_visibility(tv)
         self._bind_stock_clicks(base)
         self._last_inject = time.time()
+        with tolerated():
+            for p, (kind, _x) in enumerate(self._layout()):
+                if kind == "e":
+                    frag = self._page_at(act, p)
+                    if frag is not None and not self._holds_ours(frag):
+                        reflect.invoke(act, "dropFragmentAtPosition", jint(p))
         self._schedule_resync(700, keep=True)
         with tolerated():
             cur = int(reflect.invoke(reflect.field(act, "viewPager"), "getCurrentPosition"))
@@ -1124,14 +1190,20 @@ class _TabInjector:
         want = set()
         with tolerated():
             ctx = act.getContext()
-            res = ctx.getResources()
-            pkg = ctx.getPackageName()
-            names = ("MainTabsSettings", "Settings") if self.target == "settings" else ("MainTabsContacts", "Contacts")
+            if self.target == "settings":
+                names = ("MainTabsSettings", "Settings", "MainTabsCalls", "Calls")
+            else:
+                names = ("MainTabsContacts", "Contacts", "NewsTitle")
             for name in names:
-                rid = int(res.getIdentifier(name, "string", pkg))
-                if rid:
-                    want.add(str(ctx.getString(rid)).strip().lower())
+                val = _str_text(ctx, name).strip().lower()
+                if val:
+                    want.add(val)
         return want
+    def _tab_visible(self, tab):
+        vis = False
+        with tolerated():
+            vis = int(tab.getVisibility()) == 0
+        return vis
     def _contacts_tab_index(self, act, tabs, pos=None):
         if pos is not None:
             cands = []
@@ -1139,40 +1211,74 @@ class _TabInjector:
                 with tolerated():
                     if int(reflect.invoke(act, "indexToPosition", jint(i))) == pos:
                         cands.append(i)
-            vis = []
-            for i in cands:
-                with tolerated():
-                    if int(tabs[i].getVisibility()) == 0:
-                        vis.append(i)
+            vis = [i for i in cands if self._tab_visible(tabs[i])]
             if vis:
                 return vis[0], "position, visible"
             if cands:
                 return cands[0], "position, hidden"
         want = self._contacts_labels(act)
-        for i, t in enumerate(tabs):
-            vals = []
-            for tvw in self._text_views(t):
-                with tolerated():
-                    vals.append(str(tvw.getText()).strip().lower())
-            if want and any(v in want for v in vals):
-                return i, "label"
-        if self._cidx is not None and self._cidx < len(tabs):
+        if want:
+            for vis_only in (True, False):
+                for i, t in enumerate(tabs):
+                    if vis_only and not self._tab_visible(t):
+                        continue
+                    vals = []
+                    for tvw in self._text_views(t):
+                        with tolerated():
+                            vals.append(str(tvw.getText()).strip().lower())
+                    if any(v in want for v in vals):
+                        return i, "label"
+        if self._cidx is not None and self._cidx < len(tabs) and self._tab_visible(tabs[self._cidx]):
             return self._cidx, "cached"
-        d = 2 if self.target == "settings" else 1
-        return (d, "default") if len(tabs) > d else (None, "none")
+        if len(tabs) >= 6:
+            if self.target == "settings":
+                default_idx = 4 if _calls_tab_on(act) else 3
+            else:
+                default_idx = 1 if _news_tab_on(act) else 2
+        else:
+            default_idx = 2 if self.target == "settings" else 1
+        return (default_idx, "default") if len(tabs) > default_idx else (None, "none")
     def _refresh_cpos(self, act):
         with tolerated():
             self._base = int(reflect.invoke(act, "getFragmentsCount"))
         self._slot_missing = False
-        if self.target == "contacts":
-            with tolerated():
-                if not bool(reflect.invoke(act, "hasContactsOrFeedTab")):
-                    self._slot_missing = True
-                    self._cpos = None
-                    return None
-        with tolerated():
-            r = int(reflect.invoke(act, "getPositionCallsOrSettings" if self.target == "settings" else "getPositionContacts"))
-            self._cpos = r if r >= 0 else None
+        old_pos = self._cpos
+        new_pos = None
+        if self.target == "settings":
+            try:
+                new_pos = int(reflect.invoke(act, "getPositionCallsOrSettings"))
+            except Exception:
+                pass
+            if new_pos is None:
+                with tolerated():
+                    v = reflect.field(act, "POSITION_CALLS_OR_SETTINGS")
+                    if v is not None:
+                        new_pos = int(v)
+            if new_pos is None:
+                with tolerated():
+                    new_pos = int(reflect.invoke(act, "indexToPosition", jint(4 if _calls_tab_on(act) else 3)))
+        else:
+            if host_has_slot(act) is False:
+                self._slot_missing = True
+                self._cpos = None
+                return None
+            for m in ("getPositionContacts", "positionNewsOrContacts"):
+                try:
+                    new_pos = int(reflect.invoke(act, m))
+                    break
+                except Exception:
+                    pass
+            if new_pos is None:
+                news = _news_tab_on(act)
+                if news is not None:
+                    new_pos = 0 if news else 1
+        if new_pos is not None:
+            resolved = new_pos if new_pos >= 0 else None
+            if old_pos is not None and resolved != old_pos:
+                self._map_cache = None
+                self._pending_rebuild = True
+                self._hops = 0
+            self._cpos = resolved
             return self._cpos
         return self._cpos
     def _resolve_contacts(self, act):
@@ -1189,9 +1295,14 @@ class _TabInjector:
         idx, how = self._contacts_tab_index(act, tabs, pos)
         self._cidx = idx
         if pos is None and idx is not None:
-            stock = self._stock_pages(act, fresh=True)
-            if stock is not None and idx < len(stock):
-                pos = stock[idx]
+            with tolerated():
+                p = int(reflect.invoke(act, "indexToPosition", jint(idx)))
+                if p >= 0:
+                    pos = p
+            if pos is None:
+                stock = self._stock_pages(act, fresh=True)
+                if stock is not None and idx < len(stock):
+                    pos = stock[idx]
             if pos is None and idx < self._pages():
                 pos = idx
             self._cpos = pos
@@ -1359,7 +1470,10 @@ class _TabInjector:
         if self._orig_tab is not None and self._orig_tab.get("h") != h:
             self._unstyle_contacts_tab(act)
         if self._orig_tab is None:
-            self._orig_tab = {"h": h, "tab": tab, "texts": []}
+            orig_desc = None
+            with tolerated():
+                orig_desc = tab.getContentDescription()
+            self._orig_tab = {"h": h, "tab": tab, "texts": [], "content_desc": orig_desc}
             for tvw in self._text_views(tab):
                 with tolerated():
                     self._orig_tab["texts"].append((tvw, str(tvw.getText())))
@@ -1390,6 +1504,15 @@ class _TabInjector:
         for iv, dr in o.get("drawables", []):
             with tolerated():
                 iv.setImageDrawable(dr)
+        oh = o.get("h")
+        if oh is not None:
+            self._clicks_wrapped.discard(oh)
+            ent = self._clicks.pop(oh, None)
+            if ent and ent[1] is not None:
+                with tolerated():
+                    o["tab"].setOnClickListener(ent[1])
+            with tolerated():
+                o["tab"].setContentDescription(o.get("content_desc") or "")
     def _apply_replace(self, act, fallback=True):
         if self.mode != "replace" or act is None or not self._entries:
             return
@@ -1533,14 +1656,37 @@ class _TabInjector:
         except Exception:
             raw = None
         mapping = None
-        if len(vis) == base:
+        if raw is not None:
+            vis_set = set(vis)
+            vis_pos = [raw[i] for i in vis]
+            if (len(vis) == base and len(set(vis_pos)) == base
+                    and all(0 <= p < base for p in vis_pos)):
+                mapping = [raw[i] if i in vis_set else None for i in range(n)]
+            else:
+                # 13.4.6 indexToPosition maps hidden optional tabs onto the same page as their visible twin;
+                # prefer visible tabs (even during fade transitions when len(vis) > base) and dedupe by position.
+                cand = [None] * n
+                used = set()
+                for i in vis:
+                    p = raw[i]
+                    if 0 <= p < base and p not in used:
+                        cand[i] = p
+                        used.add(p)
+                if len(used) == base:
+                    mapping = cand
+                else:
+                    real = [p for p in raw if p >= 0]
+                    if len(real) == base and len(set(real)) == base and max(real) < base:
+                        mapping = [p if p >= 0 else None for p in raw]
+        if mapping is None and len(vis) == base:
+            ordered = list(vis)
+            with tolerated():
+                tv = reflect.field(act, "tabsView")
+                if tv is not None:
+                    ordered.sort(key=lambda i: (int(tv.indexOfChild(tabs[i])), i))
             mapping = [None] * n
-            for rank, i in enumerate(vis):
+            for rank, i in enumerate(ordered):
                 mapping[i] = rank
-        elif raw is not None:
-            real = [p for p in raw if p >= 0]
-            if len(real) == base and len(set(real)) == base and max(real) < base:
-                mapping = [p if p >= 0 else None for p in raw]
         if mapping is None:
             if cache is not None and cache[0] == base:
                 return cache[1]
@@ -1650,7 +1796,18 @@ class _TabInjector:
             keys = [int(arr.keyAt(i)) for i in range(int(arr.size())) if holds(arr.valueAt(i))]
             if len(keys) != 1:
                 raise RuntimeError("Chats position unavailable")
-            target = self._pos_of_stock(keys[0])
+            if self.mode == "add":
+                lay = self._layout()
+                chats_pos = None
+                with tolerated():
+                    chats_pos = int(reflect.invoke(act, "positionChats"))
+                if chats_pos is not None:
+                    target = self._pos_of_stock(chats_pos, lay)
+                else:
+                    k = keys[0]
+                    target = k if (0 <= k < len(lay) and lay[k][0] == "s") else self._pos_of_stock(k, lay)
+            else:
+                target = self._pos_of_stock(keys[0])
             self._goto(act, target)
             vp = reflect.field(act, "viewPager")
         except Exception:

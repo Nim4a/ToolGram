@@ -8,7 +8,7 @@ from .safe import tolerated
 from . import tabs as _tabs
 
 _TAB_LABEL = "music"
-_ANIM = {"chats": "CHATS", "contacts": "CONTACTS", "feed": "FEED", "settings": "SETTINGS", "music": "MUSIC"}
+_ANIM = {"chats": "CHATS", "contacts": "CONTACTS", "feed": "NEWS", "settings": "SETTINGS", "music": "MUSIC"}
 _GLYPH = {"chats": "\U0001F4AC", "contacts": "\U0001F465", "feed": "\U0001F4F0", "settings": "\u2699",
           "profile": "\U0001F464", "music": "\U0001F3B5"}
 
@@ -26,10 +26,13 @@ def tab_index(plugin):
 
 
 def stock_bar():
-    slot = "feed" if _tabs.host_feed_tab_on() else "contacts"
-    bar = ["chats"]
-    if _tabs.host_has_slot() is not False:
-        bar.append(slot)
+    feed = _tabs.host_feed_tab_on()
+    slot = "feed" if feed else "contacts"
+    has_slot = _tabs.host_has_slot() is not False
+    if feed:
+        bar = ([slot] if has_slot else []) + ["chats"]
+    else:
+        bar = ["chats"] + ([slot] if has_slot else [])
     return bar + ["settings", "profile"], slot
 
 
