@@ -8,6 +8,7 @@ from collections import deque
 from .compat import dynamic_proxy, find_class, jclass, run_on_ui_thread
 from .meta import _PLUGIN_VERSION
 from .safe import tolerated
+from . import fsio
 
 _TRAIL = deque(maxlen=24)
 _STATE = {"dir": None, "alive": False, "handler": None, "prev": None, "plugin": None}
@@ -24,25 +25,23 @@ def _dir():
 
 
 def _write(name, text):
-    with open(os.path.join(_dir(), name), "w", encoding="utf-8", errors="replace") as f:
-        f.write(text)
+    fsio.write_text(os.path.join(_dir(), name), text)
 
 
 def _read(name):
     try:
-        with open(os.path.join(_dir(), name), encoding="utf-8", errors="replace") as f:
-            return f.read()
+        return fsio.read_text(os.path.join(_dir(), name))
     except Exception:
         return ""
 
 
 def _rm(name):
     with tolerated():
-        os.remove(os.path.join(_dir(), name))
+        fsio.remove(os.path.join(_dir(), name))
 
 
 def crumb(msg):
-    _TRAIL.append(time.strftime("%H:%M:%S ") + str(msg)[:120])
+    _TRAIL.append(time.strftime("%H:%M:%S ") + str(msg)[:200])
 
 
 def arm(stage):
@@ -66,8 +65,9 @@ def _device():
     return out
 
 
-def short_trace(text, frames=12):
-    out, n, last, rep = [], 0, None, 0
+def short_trace(text, frames=10, tail=6):
+    """Dedupe repeated frames; per stack keep the top frames and the last callers (where it started)."""
+    items, last, rep = [], None, 0
     for ln in str(text).replace("\r", "").split("\n"):
         ln = _PREFIX.sub("", ln).rstrip()
         if not ln:
@@ -76,23 +76,48 @@ def short_trace(text, frames=12):
             rep += 1
             continue
         if rep:
-            out.append(f"  (x{rep + 1})")
+            items.append(f"  (x{rep + 1})")
             rep = 0
         last = ln
-        if ln.lstrip().startswith("at "):
-            n += 1
-            if n > frames:
-                continue
-        else:
-            n = 0
-        out.append(ln)
+        items.append(ln)
     if rep:
-        out.append(f"  (x{rep + 1})")
+        items.append(f"  (x{rep + 1})")
+    out, run = [], []
+
+    def flush():
+        ats = [k for k, x in enumerate(run) if x.lstrip().startswith("at ")]
+        if len(ats) > frames + tail:
+            lo, hi = ats[frames], ats[-tail]
+            run[lo:hi] = [f"  \u2026 {len(ats) - frames - tail} frames hidden \u2026"]
+        out.extend(run)
+        run.clear()
+    for x in items:
+        if x.lstrip().startswith("at ") or x.startswith("  (x") or x.startswith("  \u2026"):
+            run.append(x)
+        else:
+            flush()
+            out.append(x)
+    flush()
     return "\n".join(out)
+
+
+def _heap_line():
+    with tolerated():
+        rt = jclass("java.lang.Runtime").getRuntime()
+        used = (int(rt.totalMemory()) - int(rt.freeMemory())) >> 20
+        p = _STATE["plugin"]
+        n = len(p._msg_cache) if p is not None else -1
+        return "heap %d/%dMB \u00b7 cached msgs=%d \u00b7 threads=%d" % (
+            used, int(rt.maxMemory()) >> 20, n, threading.active_count())
+    return ""
 
 
 def compose(kind, trace="", pending=""):
     lines = [f"Music + {_PLUGIN_VERSION} · {time.strftime('%Y-%m-%d %H:%M')}", _device(), kind]
+    if "OutOfMemory" in str(trace):
+        h = _heap_line()
+        if h:
+            lines.append(h)
     if pending:
         lines.append("was running: " + pending)
     if trace:
@@ -214,6 +239,23 @@ def _activity():
     return None
 
 
+def _preview(full):
+    """A short, readable summary: what happened plus the first few trace lines."""
+    lines = str(full).split("\n")
+    try:
+        cut = lines.index("", 2)
+    except ValueError:
+        cut = len(lines)
+    head = lines[2:cut]
+    rest, k = [], cut + 1
+    while k < len(lines) and lines[k] != "":
+        rest.append(lines[k])
+        k += 1
+    out = (head[:2] + rest[:4]) or lines[:5]
+    out = [ln if len(ln) <= 90 else ln[:87] + "\u2026" for ln in out]
+    return "\n".join(out), len(lines)
+
+
 def _show_now(full, title):
     act = _activity()
     if act is None:
@@ -223,10 +265,11 @@ def _show_now(full, title):
     Click = _proxies()[1]
     LL = jclass("android.widget.LinearLayout")
     TV = jclass("android.widget.TextView")
-    SV = jclass("android.widget.ScrollView")
     GD = jclass("android.graphics.drawable.GradientDrawable")
     LP = jclass("android.widget.LinearLayout$LayoutParams")
-    d = float(act.getResources().getDisplayMetrics().density)
+    TF = jclass("android.graphics.Typeface")
+    dm = act.getResources().getDisplayMetrics()
+    d = float(dm.density)
 
     def dp(v):
         return int(round(v * d))
@@ -236,11 +279,15 @@ def _show_now(full, title):
         return v - (1 << 32) if v & 0x80000000 else v
 
     WHITE, BLUE = color(255, 255, 255, 255), color(255, 0, 90, 158)
-    dlg = jclass("android.app.Dialog")(act, 16973831)
-    root = LL(act)
-    root.setOrientation(1)
-    root.setBackgroundColor(BLUE)
-    root.setPadding(dp(20), dp(36), dp(20), dp(16))
+    dlg = jclass("android.app.Dialog")(act)
+    dlg.requestWindowFeature(1)
+    card = LL(act)
+    card.setOrientation(1)
+    card.setPadding(dp(22), dp(22), dp(22), dp(18))
+    bg = GD()
+    bg.setColor(BLUE)
+    bg.setCornerRadius(float(dp(24)))
+    card.setBackground(bg)
 
     def text(s, size, bold=False, mono=False, alpha=255):
         t = TV(act)
@@ -248,26 +295,37 @@ def _show_now(full, title):
         t.setTextSize(float(size))
         t.setTextColor(color(alpha, 255, 255, 255))
         if bold:
-            t.setTypeface(jclass("android.graphics.Typeface").DEFAULT_BOLD)
+            t.setTypeface(TF.DEFAULT_BOLD)
         if mono:
-            t.setTypeface(jclass("android.graphics.Typeface").MONOSPACE)
+            t.setTypeface(TF.MONOSPACE)
         return t
 
-    root.addView(text(":(", 54), LP(-2, -2))
-    tt = text("Music + ran into a problem", 20, bold=True)
-    tt.setPadding(0, dp(8), 0, 0)
-    root.addView(tt, LP(-1, -2))
-    st = text(f"{title}\nSend this to the developer.", 13, alpha=220)
-    st.setPadding(0, dp(6), 0, dp(10))
-    root.addView(st, LP(-1, -2))
-    sv = SV(act)
-    log = text(full, 11, mono=True)
-    log.setTextIsSelectable(True)
-    sv.addView(log)
-    root.addView(sv, LP(-1, 0, 1.0))
+    card.addView(text(":(", 40), LP(-2, -2))
+    tt = text("Music + ran into a problem", 19, bold=True)
+    tt.setPadding(0, dp(6), 0, 0)
+    card.addView(tt, LP(-1, -2))
+    st = text("This comes from the Music + plugin, not from Telegram. Your account and chats are fine.", 13, alpha=225)
+    st.setPadding(0, dp(6), 0, dp(12))
+    card.addView(st, LP(-1, -2))
+
+    short, total = _preview(full)
+    box = LL(act)
+    box.setOrientation(1)
+    box.setPadding(dp(12), dp(10), dp(12), dp(10))
+    bb = GD()
+    bb.setColor(color(50, 0, 0, 0))
+    bb.setCornerRadius(float(dp(12)))
+    box.setBackground(bb)
+    log = text(short, 11, mono=True, alpha=235)
+    log.setMaxLines(8)
+    log.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
+    box.addView(log, LP(-1, -2))
+    card.addView(box, LP(-1, -2))
+    more = text("Short preview of %d lines. Copy or send the full report to @AJ_Plugins." % total, 11, alpha=190)
+    more.setPadding(dp(2), dp(8), 0, dp(14))
+    card.addView(more, LP(-1, -2))
     row = LL(act)
     row.setOrientation(0)
-    row.setPadding(0, dp(12), 0, 0)
 
     def toast(s):
         with tolerated():
@@ -276,7 +334,7 @@ def _show_now(full, title):
     def copy(_v):
         cm = act.getSystemService("clipboard")
         cm.setPrimaryClip(jclass("android.content.ClipData").newPlainText("Music + log", full))
-        toast("Log copied")
+        toast("Full report copied")
 
     def saved(_v):
         def work():
@@ -287,23 +345,24 @@ def _show_now(full, title):
                 ctx = find_class("org.telegram.messenger.ApplicationLoader").applicationContext
                 base = ctx.getExternalCacheDir() or ctx.getCacheDir()
                 path = os.path.join(str(base.getAbsolutePath()), f"MusicPlus-log-{time.strftime('%Y%m%d-%H%M%S')}.txt")
-                with open(path, "w", encoding="utf-8", errors="replace") as f:
-                    f.write(full)
+                fsio.write_text(path, full)
                 ok, err = p._xfer_send_saved(path, "Music + crash log")
             _later(lambda: toast("Sent to Saved Messages" if ok else "Couldn't send: " + str(err)), 10)
         threading.Thread(target=work, daemon=True).start()
 
-    def button(label, fn, first=False):
+    def button(label, fn, first=False, primary=False):
         b = TV(act)
         b.setText(label)
         b.setTextSize(13.0)
-        b.setTextColor(WHITE)
+        b.setSingleLine(True)
+        b.setTypeface(TF.DEFAULT_BOLD)
+        b.setTextColor(BLUE if primary else WHITE)
         b.setGravity(17)
         b.setPadding(dp(6), dp(12), dp(6), dp(12))
-        bg = GD()
-        bg.setColor(color(60, 255, 255, 255))
-        bg.setCornerRadius(float(dp(10)))
-        b.setBackground(bg)
+        g = GD()
+        g.setColor(WHITE if primary else color(60, 255, 255, 255))
+        g.setCornerRadius(float(dp(14)))
+        b.setBackground(g)
         b.setOnClickListener(Click(fn))
         lp = LP(0, -2, 1.0)
         if not first:
@@ -311,9 +370,16 @@ def _show_now(full, title):
         row.addView(b, lp)
 
     button("Copy", copy, True)
-    button("Saved Messages", saved)
+    button("Saved Messages", saved, primary=True)
     button("Close", lambda _v: dlg.dismiss())
-    root.addView(row, LP(-1, -2))
-    dlg.setContentView(root)
+    card.addView(row, LP(-1, -2))
+    dlg.setContentView(card)
+    dlg.setCanceledOnTouchOutside(False)
     dlg.setCancelable(True)
+    with tolerated():
+        w = dlg.getWindow()
+        w.setBackgroundDrawable(jclass("android.graphics.drawable.ColorDrawable")(0))
+        w.setLayout(min(dp(380), int(dm.widthPixels) - dp(32)), -2)
+        w.addFlags(2)
+        w.setDimAmount(0.6)
     dlg.show()

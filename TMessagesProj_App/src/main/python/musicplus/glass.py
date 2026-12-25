@@ -1,3 +1,4 @@
+from . import perfmon
 from .compat import (
  Boolean,
  Selector,
@@ -175,8 +176,13 @@ _GLASS_CLS = None
 _GLASS_SEEN = set()
 
 
+_NOTED = set()
+
+
 def _glass_note(stage, e=None):
-    return None
+    if e is not None and stage not in _NOTED:  # first failure of each kind only
+        _NOTED.add(stage)
+        perfmon.event("glass %s failed: %r" % (stage, e))
 
 
 def _jcls(name):
@@ -190,7 +196,7 @@ def _glass_follow_on():
     with tolerated():
         pl = _PLUGIN_REF.get("plugin")
         if pl is not None:
-            return bool(pl.get_setting("glass_follow_tg", True))
+            return bool(pl.get_setting("glass_follow_tg", False))
     return True
 
 
@@ -300,7 +306,7 @@ def _glass_classes():
                 self.fn = fn
             def onPreDraw(self):
                 with tolerated():
-                    self.fn()
+                    perfmon.call("glassPreDraw", self.fn)
                 return True
         class Attach(dynamic_proxy(I_att)):
             def __init__(self, on, off):
@@ -323,6 +329,7 @@ def _glass_classes():
 class _SheetGlass:
     def __init__(self, act, root, c_bg):
         self.act, self.root, self.c_bg = act, root, int(c_bg)
+        perfmon.track(self, "glass")
         self.d = float(act.getResources().getDisplayMetrics().density)
         self.mode = None
         self.broken = False
@@ -345,6 +352,9 @@ class _SheetGlass:
         self.top_solid = False
         self.flat = False
         self.flat_cb = None
+        self.snowing = False
+        self.on_scroll = None
+        self._scr = None
         try:
             C = _glass_classes()
             if C is None:
@@ -578,12 +588,38 @@ class _SheetGlass:
             b[3].setBounds(x0, -top, x1, e)
             ov.add(b[2])
             ov.add(b[3])
+    def retheme(self, c_bg, colors=None):
+        """Theme changed live: drop the cached fade drawables and rebuild the surfaces with new colors."""
+        self.c_bg = int(c_bg)
+        st = self.stage
+        if self.fades is not None and st is not None:
+            with tolerated():
+                ov = st.getOverlay()
+                for d in self.fades:
+                    with tolerated():
+                        ov.remove(d)
+        self.fades = None
+        self.fade_key = None
+        for sf in self.surfaces:
+            for v, c in (colors or {}).items():
+                if v is not None and sf["v"].equals(v):
+                    sf["color"] = int(c)
+            if sf["drw"] is not None:
+                self._surface_off(sf)
+                self._surface_on(sf)
+        self.sig = None
+        self.force = True
     def _overlap(self, top, bot):
         st = self.stage
         if st is None:
             return
         with tolerated():
             for i in range(int(st.getChildCount())):
+                tag = None
+                with tolerated():
+                    tag = st.getChildAt(i).getTag()
+                if tag is not None and str(tag) == "xmas":
+                    continue
                 lp = st.getChildAt(i).getLayoutParams()
                 if int(lp.topMargin) != -top or int(lp.bottomMargin) != -bot:
                     lp.topMargin, lp.bottomMargin = -top, -bot
@@ -605,6 +641,10 @@ class _SheetGlass:
                     self.lib_page.setClipToPadding(False)
     def _set_pad(self, v, top, bot):
         if v is not None and (int(v.getPaddingTop()) != top or int(v.getPaddingBottom()) != bot):
+            with tolerated():
+                tag = v.getTag()
+                if tag is not None and str(tag) == "mp_fs":
+                    return  # borrowed by the Fullscreen page: its padding makes the fade
             v.setClipToPadding(False)
             v.setPadding(int(v.getPaddingLeft()), int(top), int(v.getPaddingRight()), int(bot))
     def _update(self):
@@ -616,33 +656,66 @@ class _SheetGlass:
         if self.broken:
             return
         self.tick += 1
-        if self.tick % 30 == 1:
+        if self.tick % 90 == 1:
             flags = _glass_flags()
             if flags != self.mode:
                 self._apply(flags)
         p, st, root = self.parts, self.stage, self.root
         if st is None:
             return
-        dims = (0 if self.top_solid else self._run(True), self._run(False))
-        if dims != self.ov:
-            self.ov = dims
-            self._overlap(*dims)
-        try:
-            self._fade(*dims)
-        except Exception as e:
-            _glass_note("fade", e)
+
+
+
+        lay = (int(st.getWidth()), int(st.getHeight()), self.parts is None, bool(self.flat))
+        moved = lay != self.__dict__.get("_lay")
+        if moved:
+            self._hot = 12
+        if self.force or moved or self.tick % 12 == 1:
+            self._lay = lay
+            dims = (0 if self.top_solid else self._run(True), self._run(False))
+            if dims != self.ov:
+                self.ov = dims
+                self._overlap(*dims)
+            try:
+                self._fade(*(self.ov or dims))
+            except Exception as e:
+                _glass_note("fade", e)
         if p is None:
             return
         w, h = int(root.getWidth()), int(root.getHeight())
         if w <= 0 or h <= 0:
             return
         n = int(st.getChildCount())
-        sig = (w, h, tuple(int(x.getScrollY()) for x in self.pages), int(st.getHeight()),
-       tuple((int(st.getChildAt(i).getTranslationX()), int(st.getChildAt(i).getVisibility())) for i in range(n)))
+        if self.snowing and self.on_scroll is not None:
+            try:
+                scr = tuple(int(x.getScrollY()) for x in self.pages)
+                if self.lib_sv is not None:
+                    scr += (int(self.lib_sv.getScrollY()),)
+                if self._scr is not None and scr != self._scr:
+                    self.on_scroll()
+                self._scr = scr
+            except Exception as e:
+                _glass_note("snow", e)
+        else:
+            self._scr = None
+        hot = self.__dict__.get("_hot", 0)
+        full = self.force or hot > 0 or self.tick % 3 == 0 or "_kids" not in self.__dict__
+        if hot > 0:
+            self._hot = hot - 1
+        if full:
+            kids = []
+            for i in range(n):
+                c = st.getChildAt(i)
+                kids.append((int(c.getTranslationX()), int(c.getVisibility())))
+            kids = tuple(kids)
+            if kids != self.__dict__.get("_kids"):
+                self._kids, self._hot = kids, 12
+        sig = (w, h, tuple(int(x.getScrollY()) for x in self.pages), lay[1], self._kids)
         changed = sig != self.sig
-        if changed or self.tick % 20 == 0 or self.force:
+        every = 45 if self.snowing else 20  # snow keeps frames coming; don't re-blur the stage 3x/s for it
+        if changed or self.tick % every == 0 or self.force:
             self.force = False
-            if changed or self.tick % 20 == 0:
+            if changed or self.tick % every == 0:
                 self.sig = sig
                 self.ver += 1
             rect, rects = p["rect"], p["rects"]
@@ -653,7 +726,7 @@ class _SheetGlass:
             p["sup"].invalidateResultRenderNodes(p["capture"], w, h)
             p["src"].setSize(w, h)
             p["src"].updateDisplayListIfNeeded()
-        for sf in self.surfaces:
+        for sf in (self.surfaces if full else ()):
             if sf["drw"] is None:
                 continue
             v = sf["v"]
@@ -686,7 +759,7 @@ class _SheetDrag:
     def _under(self, x, y):
         out = []
         for v in self.scrolls():
-            if _hit(v, x, y):
+            if v is not None and _hit(v, x, y):
                 out.append(v)
         return out
     @staticmethod

@@ -1,3 +1,4 @@
+from .. import perfmon
 from ..compat import (
  dynamic_proxy,
  find_class,
@@ -8,6 +9,7 @@ from ..compat import (
  run_on_ui_thread,
 )
 import threading
+import time
 from elyx import strings
 from ..helpers import _argb
 from ..android import (
@@ -29,7 +31,7 @@ from .. import tint
 class _QueueEditorCore:
     ROW_DP = 56
     COVER_DP = 44
-    QUEUE_BATCH_ROWS = 60
+    QUEUE_BATCH_ROWS = 40
     QUEUE_PREPEND_ROWS = 30
     QUEUE_CHUNK_ROWS = 12
     QUEUE_EDGE_ROWS = 10
@@ -44,6 +46,7 @@ class _QueueEditorCore:
     ghost = False
 
     def __init__(self, plugin, activity):
+        perfmon.track(self, "editor:" + type(self).__name__)
         self.p = plugin
         self.act = activity
         dm = activity.getResources().getDisplayMetrics()
@@ -94,29 +97,37 @@ class _QueueEditorCore:
         self.handler = Handler(Looper.getMainLooper())
         self.tick_run = self.Run(self._auto_tick)
         self.LP = jclass("android.widget.LinearLayout$LayoutParams")
-        self.c_bg = self._theme("key_windowBackgroundGray", self._theme("key_dialogBackground", -1))
-        self.c_item = self._theme("key_windowBackgroundWhite", self.c_bg)
-        self.c_text = self._theme("key_windowBackgroundWhiteBlackText", _argb(255, 33, 33, 33))
-        self.c_sub = self._theme("key_windowBackgroundWhiteGrayText2", _argb(255, 138, 138, 138))
-        self.c_accent = self._theme("key_player_buttonActive",
-       self._theme("key_windowBackgroundWhiteBlueText", _argb(255, 42, 139, 234)))
-        self.c_line = self._theme("key_divider", _argb(40, 128, 128, 128))
-        self.c_sel = _mix(self.c_item, self.c_accent, 0.18)
-        self.c_player_bg = self._theme("key_player_background", self.c_item)
-        self.c_player_text = self._theme("key_player_actionBarTitle", self.c_text)
-        self.c_player_sub = self._theme("key_player_actionBarSubtitle", self.c_sub)
-        self.c_player_button = self._theme("key_player_button", self.c_sub)
-        self.c_player_progress = self._theme("key_player_progress", self.c_accent)
+        for k, v in self._read_palette().items():
+            setattr(self, k, v)
         self.base_accent, self.base_progress = self.c_accent, self.c_player_progress
         t = tint.current()
-        if t is not None:
+        if t is not None and not tint.theme_driven():
             self.c_accent = self.c_player_progress = t
             self.c_sel = _mix(self.c_item, t, 0.18)
-        self.c_player_progress_bg = self._theme("key_player_progressBackground",
-       _mix(self.c_player_bg, self.c_player_sub, 0.34))
         self.R_BIG = 18
         self.R_SMALL = 5
         self.c_red = self._theme("key_text_RedBold", _argb(255, 229, 57, 53))
+
+    def _read_palette(self):
+        th = self._theme
+        c_bg = th("key_windowBackgroundGray", th("key_dialogBackground", -1))
+        c_item = th("key_windowBackgroundWhite", c_bg)
+        c_text = th("key_windowBackgroundWhiteBlackText", _argb(255, 33, 33, 33))
+        c_sub = th("key_windowBackgroundWhiteGrayText2", _argb(255, 138, 138, 138))
+        c_accent = th("key_player_buttonActive", th("key_windowBackgroundWhiteBlueText", _argb(255, 42, 139, 234)))
+        c_player_bg = th("key_player_background", c_item)
+        c_player_sub = th("key_player_actionBarSubtitle", c_sub)
+        return {
+            "c_bg": c_bg, "c_item": c_item, "c_text": c_text, "c_sub": c_sub, "c_accent": c_accent,
+            "c_line": th("key_divider", _argb(40, 128, 128, 128)),
+            "c_sel": _mix(c_item, c_accent, 0.18),
+            "c_player_bg": c_player_bg,
+            "c_player_text": th("key_player_actionBarTitle", c_text),
+            "c_player_sub": c_player_sub,
+            "c_player_button": th("key_player_button", c_sub),
+            "c_player_progress": th("key_player_progress", c_accent),
+            "c_player_progress_bg": th("key_player_progressBackground", _mix(c_player_bg, c_player_sub, 0.34)),
+        }
 
     def dp(self, v) -> int:
         return int(round(v * self.density))
@@ -317,9 +328,18 @@ class _QueueEditorCore:
         return True
 
     def show(self):
+        self.p._lyr_mini = None
         self._load()
         self._build_shell()
         self._show_rest()
+        self._restore_last_tab()
+
+    def _restore_last_tab(self):
+        pass
+        t = getattr(self.p, "_last_tab", None)
+        if t in ("queue", "library", "lyrics") and t != self.tab:
+            with tolerated():
+                self._set_tab(t)
 
     def _build_shell(self, staged=False):
         act = self.act
@@ -361,11 +381,17 @@ class _QueueEditorCore:
         hdr_left = LinearLayout(act)
         hdr_left.setOrientation(0)
         hdr_left.setGravity(16)
+        self.hdr_full = None
+        # no fullscreen icon here any more: swipe up on the mini player opens the fullscreen player
         if tab:
-            hdr_left.addView(self._lib_progress_make(4), LP(self.dp(96), header_h))
+            if self.hdr_full is not None:
+                hdr_left.addView(self.hdr_full, LP(self.dp(44), header_h))
+            hdr_left.addView(self._lib_progress_make(4), LP(self.dp(80), header_h))
         else:
             hdr_left.addView(self._header_btn(("ic_close_white", "msg_close"),
           self._header_close), LP(self.dp(48), header_h))
+            if self.hdr_full is not None:
+                hdr_left.addView(self.hdr_full, LP(self.dp(44), header_h))
             progress_lp = LP(self.dp(80), header_h)
             progress_lp.setMargins(self.dp(1), 0, self.dp(2), 0)
             hdr_left.addView(self._lib_progress_make(8), progress_lp)
@@ -385,7 +411,7 @@ class _QueueEditorCore:
         alp.setMargins(0, 0, self.dp(6), 0)
         title_row.addView(self.hdr_avatar_box, alp)
         with tolerated():
-            _wpx = int(act.getResources().getDisplayMetrics().widthPixels)
+            _wpx = int(self._content_w())
             _rl, _rr = (108, 108) if tab else (124, 124)
             _decor = (19 if tab else 16) + 6 + (17 if tab else 16) + 5 + 4
             self.title.setMaxWidth(max(self.dp(60), _wpx - self.dp(_rl + _rr + _decor)))
@@ -405,14 +431,15 @@ class _QueueEditorCore:
         hdr_right.setOrientation(0)
         hdr_right.setGravity(16)
         bsz = self.dp(self.BAR_BTN_DP)
-        hdr_right.addView(self.hdr_more, LP(bsz, bsz))
         self.hdr_search = self._header_btn(
        ("msg_search", "ic_ab_search", "msg2_search", "ic_search"),
        self._toggle_library_search)
-        self.hdr_search.setVisibility(8)
+        self.hdr_search.setVisibility(0 if self.tab in ("queue", "lyrics") else 8)
         with tolerated():
-            self.hdr_search.setContentDescription(strings("search_library"))
+            self.hdr_search.setContentDescription(strings(
+                {"queue": "search_queue", "lyrics": "lyrics_search_hint"}.get(self.tab, "search_library")))
         hdr_right.addView(self.hdr_search, LP(bsz, bsz))
+        hdr_right.addView(self.hdr_more, LP(bsz, bsz))  # context menu stays at the far right
         header = self._centered_bar(hdr_left, title_col, hdr_right, 108 if tab else 124,
        side_dp=8 if tab else 4)
         root.addView(header, LP(-1, header_h if tab else -2))
@@ -453,6 +480,8 @@ class _QueueEditorCore:
         self.ghost_box = LinearLayout(act)
         self.ghost_box.setOrientation(1)
         outer.addView(self.ghost_box, LP(-1, -2))
+        with tolerated():
+            self._build_queue_search(outer)
         self.scroll.addView(outer)
         sbg = GradientDrawable()
         sbg.setColor(self.c_bg)
@@ -480,6 +509,7 @@ class _QueueEditorCore:
 
     def _build_shell_end(self):
         root, dlg = self._shell_part
+        self._build_xmas(self.stage)
         LP = self.LP
         self._style_tabs()
         move_tabs_to_top = bool(self.p.get_setting("move_tabs_to_top", False))
@@ -557,7 +587,9 @@ class _QueueEditorCore:
             if fade:
                 root.setAlpha(0.0)
             self.host_frame.addView(root, jclass("android.widget.FrameLayout$LayoutParams")(
-          _wide_px(act, 840) or -1, -1, 1))
+          self._tab_w(), -1, 1))
+            with tolerated():
+                self.host_frame.addOnLayoutChangeListener(_layoutchg_proxy()(self._fit_tab_w))
             self._style_tabs()
         else:
             with tolerated():
@@ -579,7 +611,7 @@ class _QueueEditorCore:
                 win.setLayout(self._sheet_w(), self.h_max)
                 win.setGravity(80)
             _attach_sheet_drag(
-          self, dlg, lambda: [self.scroll, self.lib_sv],
+          self, dlg, lambda: [self.scroll, self.lib_sv, getattr(self, "lyr_sv", None)],
           lambda: int(self.root.getTop()), self._sd_can_start, self._sd_can_up,
           self._sd_begin, self._sd_move, self._sd_end)
         self.queue_lazy_ready = False
@@ -615,6 +647,8 @@ class _QueueEditorCore:
         self.mini_run = self.Run(self._mini_tick)
         self._mini_update()
         self.handler.postDelayed(self.mini_run, 500)
+        with tolerated():
+            self._pev_install()
         if not tab:
             try:
                 dlg.show()
@@ -631,6 +665,8 @@ class _QueueEditorCore:
         if fade:
             self.handler.post(self.Run(self._fade_root_in))
         self.p._update_schedule()
+        with tolerated():
+            self._cta_arm()
 
     def _fade_root_in(self):
         r = self.root
@@ -722,7 +758,7 @@ class _QueueEditorCore:
 
     _SIG_SETTINGS = ("bar_height", "dynamic_tint", "glass_follow_tg", "keep_sheet_alive", "lock_queue",
                      "lyrics_keep_awake", "mini_compact", "move_tabs_to_top", "queue_tint_anim", "replace_row",
-                     "sheet_expand_first", "sheet_min_height", "hq_thumbs", "lib_grid_columns")
+                     "sheet_expand_first", "sheet_min_height", "hq_thumbs", "lib_grid_columns", "holiday_effects")
 
     def theme_sig(self):
         cols = tuple(self._theme(n, -1) for n in (
@@ -730,11 +766,12 @@ class _QueueEditorCore:
             "key_windowBackgroundWhiteBlackText", "key_windowBackgroundWhiteGrayText2", "key_player_buttonActive",
             "key_player_background", "key_divider"))
         sets = tuple(str(self.p.get_setting(k, None)) for k in self._SIG_SETTINGS)
-        return cols + (tint.current(),) + sets
+        return cols + (None if tint.theme_driven() else tint.current(),) + sets
 
     def attach_prewarmed(self, host):
         self.host_frame = host
         self._show_rest(defer_data=True)
+        self._restore_last_tab()
 
     TABS = (("library", "library"), ("queue", "queue"), ("lyrics", "lyrics"))
 
@@ -755,6 +792,11 @@ class _QueueEditorCore:
             ov.addView(t, self.LP(-2, -2))
             self.stage.addView(ov, jclass("android.widget.FrameLayout$LayoutParams")(-1, -1))
             self._queue_loading = ov
+            with tolerated():
+                self._xmas_to_front()
+            with tolerated():
+                self.scroll.animate().cancel()
+                self.scroll.setAlpha(1.0)
             self.scroll.setVisibility(4)
             self.handler.postDelayed(self.Run(self._loading_failsafe), 4000)
 
@@ -792,21 +834,107 @@ class _QueueEditorCore:
                 and self.__dict__.get("_queue_loading") is None and self.tab == "queue":
             self._queue_loading_show()
 
+    _SETTLE_MAX_MS = 2500
+    _SETTLE_STEP_MS = 50
+    _SETTLE_STABLE_FRAMES = 3
+
     def _queue_loading_hide(self):
         self._q_revealed = True
-        ov = self.__dict__.pop("_queue_loading", None)
-        ph = self.__dict__.pop("_placeholder", None)
-        if ov is None and ph is None:
+        if self.__dict__.get("_queue_loading") is None and self.__dict__.get("_placeholder") is None:
             return
+        if self.__dict__.get("_settle_token") is not None:
+            return
+        tok = self._settle_token = object()
         with tolerated():
             if self.tab == "queue":
+                self.scroll.setAlpha(0.0)
                 self.scroll.setVisibility(0)
+        self._settle_state = {"t0": time.monotonic(), "last_y": None, "stable": 0, "kicked": False}
+        self.handler.postDelayed(self.Run(lambda: self._settle_check(tok)), self._SETTLE_STEP_MS)
+
+    def _settle_ready(self, st):
+        if self.tab != "queue":
+            return True
+        if getattr(self, "queue_load_pending", False) or getattr(self, "_resuming", False):
+            return False
+        if not self.items:
+            return True
+        pos = self._playing_pos()
+        if pos < 0:
+            return True
+        if pos < self.win_start or pos >= self.win_end:
+            if not st["kicked"]:
+                st["kicked"] = True
+                with tolerated():
+                    self._scroll_to_playing()
+            return False
+        if not self._current_row_visible():
+            if not st["kicked"]:
+                st["kicked"] = True
+                with tolerated():
+                    self._snap_to_playing_predraw()
+            st["stable"] = 0
+            return False
+        sv = self.scroll
+        if int(sv.getHeight()) <= 0 or int(self.container.getChildCount()) <= 0:
+            return False
+        y = int(sv.getScrollY())
+        if y == st["last_y"]:
+            st["stable"] += 1
+        else:
+            st["stable"] = 0
+            st["last_y"] = y
+        return st["stable"] >= self._SETTLE_STABLE_FRAMES
+
+    def _settle_check(self, tok):
+        if self.__dict__.get("_settle_token") is not tok:
+            return
+        if getattr(self, "_cancelled", False):
+            self._settle_finish(tok, animate=False)
+            return
+        st = self._settle_state
+        ready = False
+        with tolerated():
+            ready = self._settle_ready(st)
+        timed_out = (time.monotonic() - st["t0"]) * 1000.0 > self._SETTLE_MAX_MS
+        if ready or timed_out:
+            self._settle_finish(tok)
+            return
+        self.handler.postDelayed(self.Run(lambda: self._settle_check(tok)), self._SETTLE_STEP_MS)
+
+    def _settle_finish(self, tok, animate=True):
+        if self.__dict__.get("_settle_token") is not tok:
+            return
+        self._settle_token = None
+        self._settle_state = None
+        ov = self.__dict__.pop("_queue_loading", None)
+        ph = self.__dict__.pop("_placeholder", None)
+        sv = self.scroll
+        with tolerated():
+            if self.tab == "queue":
+                sv.setVisibility(0)
+                if animate:
+                    sv.animate().cancel()
+                    sv.animate().alpha(1.0).setDuration(220).start()
+                else:
+                    sv.setAlpha(1.0)
+            else:
+                sv.setAlpha(1.0)
         for v, parent in ((ov, getattr(self, "stage", None)), (ph, getattr(self, "host_frame", None))):
             if v is None or parent is None:
                 continue
-            with tolerated():
-                v.animate().alpha(0.0).setDuration(180).withEndAction(
-              self.Run(lambda v=v, parent=parent: parent.removeView(v))).start()
+            def drop(v=v, parent=parent):
+                with tolerated():
+                    parent.removeView(v)
+            if not animate:
+                drop()
+                continue
+            try:
+                v.animate().alpha(0.0).setDuration(220).withEndAction(self.Run(drop)).start()
+            except Exception:
+                drop()
+        with tolerated():
+            self._update_locate_visibility()
 
     def _glass_surfaces(self):
         g = getattr(self, "_glass", None)
@@ -899,12 +1027,22 @@ class _QueueEditorCore:
             self.tab_pr.set(self._tab_index(self.tab))
 
     def _page_of_tab(self, name):
-        return self.scroll if name == "queue" else self.tab_pages.get(name)
+        if name == "queue":
+            return self.scroll
+        return self.tab_pages.get(name)
+
+    def _lib_tab(self):
+        """True while the library page is the one on screen."""
+        return self.tab == "library"
+
+    def _lib_is_detail(self):
+        return self.lib_state[0] != "home"
 
     def _tab_anim_end(self, snap=True):
         had = self._tab_anim is not None
         self._tab_anim = None
         with tolerated():
+            shown = self._page_of_tab(self.tab)
             for name in self.tab_btns:
                 page = self._page_of_tab(name)
                 if page is None:
@@ -912,7 +1050,7 @@ class _QueueEditorCore:
                 page.setTranslationX(0.0)
                 with tolerated():
                     page.setLayerType(0, None)
-                page.setVisibility(0 if name == self.tab else 8)
+                page.setVisibility(0 if page is shown else 8)
             if had:
                 self.stage.setClipChildren(False)
         if snap:
@@ -996,6 +1134,11 @@ class _QueueEditorCore:
             return
         if self.drag is not None:
             return
+        if name == "lyrics" and self.__dict__.get("_over_full") and self._lyr_full:
+            # the lyrics are on the Fullscreen page under this sheet: close the sheet and show them there
+            self.dialog.dismiss()
+            self.handler.postDelayed(self.Run(lambda: self._lyr_full_page("lyrics")), 80)
+            return
         if self.sel_mode:
             self._exit_sel()
         old = self.tab
@@ -1003,6 +1146,9 @@ class _QueueEditorCore:
         if self._tab_anim is not None:
             self._tab_anim_end(snap=False)
         self.tab = name
+        self.p._last_tab = name
+        with tolerated():
+            self._cta_on_tab()
         pin = self._page_of_tab(name)
         pout = self._page_of_tab(old)
         for key in self.tab_btns:
@@ -1012,7 +1158,12 @@ class _QueueEditorCore:
         self.mini_box.setVisibility(0)
         self.mini_box.setTranslationY(0.0)
         self.hdr_more.setVisibility(0 if name in ("queue", "lyrics") else 8)
-        self.hdr_search.setVisibility(0 if name == "library" else 8)
+        self.hdr_search.setVisibility(0 if name in ("library", "queue", "lyrics") else 8)
+        if old == "lyrics" and name != "lyrics" and self.__dict__.get("lyr_search_on"):
+            with tolerated():
+                self._lyr_search_set(False)
+        with tolerated():
+            self.hdr_full.setVisibility(0)
         self._update_library_search_button()
         self._update_title()
         def _heavy(name=name):
@@ -1028,7 +1179,7 @@ class _QueueEditorCore:
                     with tolerated():
                         fresh = self.__dict__.get("_lib_dsig_done") == self._lib_data_sig()
                 if fresh:
-                    self.main_header.setVisibility(8 if self.lib_state[0] != "home" else 0)
+                    self.main_header.setVisibility(8 if self._lib_is_detail() else 0)
                     self.handler.postDelayed(self.Run(self._lib_load_covers), 30)
                 else:
                     self._lib_render()
@@ -1089,7 +1240,7 @@ class _QueueEditorCore:
         self.lib_search_clear = self._glyph_icon(("msg_close", "ic_close_white", "msg_cancel"), self.c_sub, pad=8, size=18)
         self.lib_search_clear.setContentDescription(strings("clear_library_search"))
         self.lib_search_clear.setOnClickListener(
-       self.Click(lambda v: self.lib_search_input.setText("")))
+       self.Click(lambda v: self._set_library_search(False, clear=True)))
         self.lib_search_bar.addView(self.lib_search_clear, self.LP(self.dp(38), self.dp(44)))
         search_lp = self.LP(-1, self.dp(48))
         search_lp.setMargins(self.dp(12), self.dp(8), self.dp(12), self.dp(4))
@@ -1142,7 +1293,7 @@ class _QueueEditorCore:
                                     editor.__dict__.pop("_pl_ghosts", None)
                                     editor._lib_reset_selection(None)
                                 editor._lib_render()
-                    editor.handler.postDelayed(editor.Run(apply_search), 350)
+                    editor.handler.postDelayed(editor.Run(apply_search), 700)
             def afterTextChanged(self, s):
                 pass
         self._lib_search_watcher = LibrarySearchWatcher()

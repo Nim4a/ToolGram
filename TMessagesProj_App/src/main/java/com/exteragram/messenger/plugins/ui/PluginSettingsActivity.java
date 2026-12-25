@@ -175,7 +175,7 @@ public class PluginSettingsActivity extends UniversalFragment {
                 FileLog.e("[MusicPlus settings] row build error: " + t.getMessage(), t);
             }
         }
-        items.add(UItem.asShadow("Music + v1.5 — integrated in ToolGram"));
+        items.add(UItem.asShadow("Music + v2.0.1 — integrated in ToolGram"));
     }
 
     @Override
@@ -191,7 +191,23 @@ public class PluginSettingsActivity extends UniversalFragment {
             } else if ("selector".equals(row.type)) {
                 showSelectorDialog(row);
             } else if ("text".equals(row.type)) {
-                invokeCallback(row.pyObj, "on_click", view);
+                boolean clicked = invokeCallback(row.pyObj, "on_click", view);
+                if (!clicked && hasAttr(row.pyObj, "create_sub_fragment")) {
+                    try {
+                        PyObject sub = row.pyObj.get("create_sub_fragment");
+                        if (sub != null) {
+                            PyObject frag = sub.call();
+                            if (frag != null) {
+                                Object javaFrag = frag.toJava(Object.class);
+                                if (javaFrag instanceof org.telegram.ui.ActionBar.BaseFragment) {
+                                    presentFragment((org.telegram.ui.ActionBar.BaseFragment) javaFrag);
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        FileLog.e("[MusicPlus settings] subfragment error: " + t.getMessage(), t);
+                    }
+                }
             }
         } catch (Throwable t) {
             FileLog.e("[MusicPlus settings] onClick error: " + t.getMessage(), t);
@@ -225,6 +241,15 @@ public class PluginSettingsActivity extends UniversalFragment {
             if (r.id == id) return r;
         }
         return null;
+    }
+
+    private static boolean hasAttr(PyObject obj, String attr) {
+        if (obj == null) return false;
+        try {
+            return obj.containsKey(attr) && obj.get(attr) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean invokeCallback(PyObject obj, String attr, Object arg) {

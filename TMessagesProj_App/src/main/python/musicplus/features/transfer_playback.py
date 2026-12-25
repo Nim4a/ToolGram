@@ -23,7 +23,13 @@ from ..editor import _QueueEditor
 from ..sheets import _jc
 from ..native_sheets import _NativeSheet, _ProgressSheet
 from ..safe import tolerated
+from .. import fsio
 from ..constants import HOWTO_URL
+
+
+def _ck_stats(t):
+    x = t.get("x")
+    return "x%d" % int(x) if x else "m%d_%d" % (int(t["d"]), int(t["i"]))
 
 
 class _PluginTransferPlayback:
@@ -59,11 +65,48 @@ class _PluginTransferPlayback:
         u = str(by.get("u") or "").strip().lstrip("@")
         return ("@" + u) if u else str(by.get("n") or "").strip()
 
+    def _xfer_unavail_why(self, it):
+        """Same availability pre-check Add to Playlist uses; returns a cause code, or None if the track is fine."""
+        try:
+            from .. import availability as _av
+            m = it
+            if isinstance(it, dict):
+                if it.get("pf"):
+                    return None
+                k = (int(it["i"]), int(it["d"]))
+                if k in self._msg_missing:
+                    return "NOT_FOUND (pre-check)"
+                m = dict.get(self._msg_cache, k)
+                if m is None:
+                    return None
+            elif self._pm_is_synth(m):
+                return None
+            if not _av.gone(m):
+                return None
+            with tolerated():
+                if bool(getattr(m, "isRestrictedMessage", False)) or \
+              _av.restricted_reason(getattr(m.messageOwner, "restriction_reason", None)):
+                    return "RESTRICTED (pre-check)"
+            if _av.inaccessible(m):
+                return "NOT_PARTICIPANT (pre-check)"
+            return "NOT_FOUND (pre-check)"
+        except Exception:
+            return None
+
     def _xfer_share_tracks(self, name, items):
-        tracks = self._xfer_tracks(self._lib_dicts([m for m in (items or ()) if m is not None]))
+        raw = [m for m in (items or ()) if m is not None]
+        keep, pre = [], {}
+        for it in raw:
+            why = self._xfer_unavail_why(it)
+            if why:
+                pre[why] = pre.get(why, 0) + 1
+            else:
+                keep.append(it)
+        tracks = self._xfer_tracks(self._lib_dicts(keep))
+        self._share_pre = pre
         self._share_stats = {"raw": len(items or ()), "conv": len(tracks)}
         if not tracks:
-            self._bulletin(strings("nothing_to_share"), error=True)
+            self._bulletin(strings("those_tracks_arent_available_any_more") if pre else strings("nothing_to_share"), error=True)
             return
         nm = str(name or "").strip()[:60] or strings("playlist")
         self._archive_share(nm, tracks)
@@ -73,27 +116,111 @@ class _PluginTransferPlayback:
        lambda: fetch(lambda items: self._xfer_share_tracks(name, items)))
 
 
+    def _xfer_stats_blob(self):
+        """Listening stats as plain JSON. Tracks are keyed by Telegram (message id, chat id), exactly like the
+        library, so after an import they attach to the same songs and play from the same messages."""
+        with tolerated():
+            self._st_flush_cur()
+        with self._st_lock:
+            d = self._st_data()
+            blob = {"v": 1, "trk": {}, "days": {}, "hrs": {}, "rec": []}
+            for k, r in d["trk"].items():
+                if isinstance(r, dict):
+                    blob["trk"][str(k)] = dict(r)
+            for k, v in d["days"].items():
+                blob["days"][str(k)] = {str(c): [int(x[0]), int(x[1])] for c, x in v.items()}
+            for k, v in d["hrs"].items():
+                blob["hrs"][str(k)] = [int(x) for x in v][:24]
+            blob["rec"] = [dict(r) for r in d["rec"] if isinstance(r, dict)][:30]
+        return blob if blob["trk"] else None
+
+    def _xfer_stats(self):
+        return {"musicplus": 1, "kind": "stats", "exported": int(time.time()), "by": self._xfer_creator(),
+                "stats": self._xfer_stats_blob() or {"v": 1, "trk": {}, "days": {}, "hrs": {}, "rec": []}}
+
+    def _xfer_stats_merge(self, blob):
+        """Merge imported stats. Idempotent: per track and per day the larger counter wins, so importing the
+        same file again (or on the same account) never doubles anything. Returns the number of tracks touched."""
+        if not isinstance(blob, dict):
+            return 0
+        def num(x):
+            try:
+                return max(0, int(x))
+            except Exception:
+                return 0
+        n = 0
+        with self._st_lock:
+            d = self._st_data()
+            for k, r in dict(blob.get("trk") or {}).items():
+                if not isinstance(r, dict):
+                    continue
+                k = str(k)[:40]
+                row = d["trk"].get(k)
+                clean = {kk: r[kk] for kk in ("i", "d", "x") if kk in r and isinstance(r[kk], (int, float))}
+                for kk in ("t", "a"):
+                    clean[kk] = str(r.get(kk) or "")[:200]
+                clean["s"] = num(r.get("s"))
+                if row is None:
+                    row = d["trk"][k] = dict(clean, n=0, ms=0)
+                else:
+                    for kk, v in clean.items():
+                        if v not in ("", 0, None) and not row.get(kk):
+                            row[kk] = v
+                row["n"] = max(num(row.get("n")), num(r.get("n")))
+                row["ms"] = max(num(row.get("ms")), num(r.get("ms")))
+                n += 1
+            for day, rows in dict(blob.get("days") or {}).items():
+                if not isinstance(rows, dict) or not str(day).isdigit():
+                    continue
+                cur = d["days"].setdefault(str(day), {})
+                for ck, v in rows.items():
+                    if isinstance(v, (list, tuple)) and len(v) >= 2:
+                        a = cur.setdefault(str(ck), [0, 0])
+                        a[0], a[1] = max(num(a[0]), num(v[0])), max(num(a[1]), num(v[1]))
+            for day, hrs in dict(blob.get("hrs") or {}).items():
+                if isinstance(hrs, (list, tuple)) and str(day).isdigit():
+                    cur = d["hrs"].setdefault(str(day), [0] * 24)
+                    for h in range(min(24, len(hrs))):
+                        cur[h] = max(num(cur[h]), num(hrs[h]))
+            have = {_ck_stats(r) for r in d["rec"]}
+            for r in list(blob.get("rec") or [])[:30]:
+                if isinstance(r, dict) and ("x" in r or ("i" in r and "d" in r)):
+                    with tolerated():
+                        if _ck_stats(r) not in have:
+                            have.add(_ck_stats(r))
+                            d["rec"].append({kk: r[kk] for kk in ("i", "d", "t", "a", "s", "x") if kk in r})
+            d["rec"] = d["rec"][:30]
+            self._st_dirty = True
+            self._st_ver += 1
+        with tolerated():
+            self._st_prune()
+        self._st_save(True)
+        with tolerated():
+            self._smart_sync()
+        return n
+
     def _xfer_library(self):
         d = self._lib_data()
         return {"musicplus": 1, "kind": "library", "exported": int(time.time()), "by": self._xfer_creator(),
        "playlists": [{"name": p.get("name"), "created": int(p.get("created") or 0),
        "tracks": self._xfer_tracks(p.get("tracks"))}
        for p in d["playlists"] if p.get("id") not in self._XFER_SKIP],
-       "chats": [{"d": int(c["d"]), "t": int(c.get("t") or 0), "n": c.get("n")} for c in d["chats"]],
-       "friends": [{"d": int(f.get("d", f.get("id", 0)) or 0), "h": int(f.get("h", 0) or 0), "n": f.get("n")}
+       "chats": [dict({"d": int(c["d"]), "t": int(c.get("t") or 0), "n": c.get("n")}, **({"u": c["u"]} if c.get("u") else {})) for c in d["chats"] if not c.get("s")],
+       "friends": [dict({"d": int(f.get("d", f.get("id", 0)) or 0), "h": int(f.get("h", 0) or 0), "n": f.get("n")}, **({"u": f["u"]} if f.get("u") else {}))
        for f in d["friends"]],
-       "views": d.get("views") or {}}
+       "views": d.get("views") or {},
+       "stats": self._xfer_stats_blob()}
 
     _XFER_SETTING_SKIP = ("library_v1", "live_queue_v1", "export_library_now", "export_settings_now",
-    "clear_offline_cache_now", "excluded_artists_open", "lib_section_order_open", "update_last", "update_seen")
+    "clear_offline_cache_now", "excluded_artists_open", "lib_section_order_open", "update_last", "update_seen", "unavail_v1")
     _XFER_SETTING_KEYS = ("glass_follow_tg", "sheet_expand_first",
-    "sheet_min_height", "tab_enabled", "tab_style", "tab_index", "drawer_enabled", "replace_row", "dynamic_tint", "keep_sheet_alive",
-    "lyrics_keep_awake", "mini_compact",
+    "sheet_min_height", "tab_enabled", "tab_style", "tab_index", "drawer_enabled", "replace_row", "dynamic_tint", "tint_mode", "keep_sheet_alive",
+    "fp_keep_awake", "fp_gesture_handle", "lyrics_keep_awake", "lyrics_mini_line", "lyrics_mini_mode", "mini_compact",
     "hq_thumbs", "hq_thumbs_default_migrated", "persist_track_cache", "keep_queue_cached",
     "lib_auto_refresh", "lib_grid_columns", "lib_section_order", "artist_min_tracks", "pinned_artists",
-    "excluded_artists", "max_queue_songs", "lock_queue", "locked_queue_behavior", "locked_queue_behavior_v2_migrated",
+    "excluded_artists", "max_queue_songs", "lock_queue", "locked_queue_behavior", "locked_queue_behavior_v2_migrated", "max_queue_steps_v2_migrated",
     "locked_queue_behavior_v3_migrated", "respect_hashtag", "respect_topic",
-    "sleep_wait_for_last_track", "crossfade_sec", "pb_speed", "pb_pitch", "eq_on", "eq_gains", "eq_preset", "eq_user_presets", "eq_bass", "eq_virt", "eq_loud", "offline_mode", "offline_mode_v2", "stall_timeout_v5", "cancel_skipped_download", "preload_next_track", "update_check")
+    "sleep_wait_for_last_track", "crossfade_sec", "pb_speed", "pb_pitch", "eq_on", "eq_gains", "eq_preset", "eq_user_presets", "eq_bass", "eq_virt", "eq_loud", "eq_rev", "eq_dist", "eq_8d", "offline_mode", "offline_mode_v2", "stall_timeout_v5", "cancel_skipped_download", "preload_next_track", "update_check")
 
     def _xfer_settings(self):
         out = {}
@@ -111,7 +238,7 @@ class _PluginTransferPlayback:
 
     def _xfer_parse(self, text):
         o = json.loads((text or "").lstrip("\ufeff"))
-        if not isinstance(o, dict) or o.get("musicplus") != 1 or o.get("kind") not in ("playlist", "library", "settings"):
+        if not isinstance(o, dict) or o.get("musicplus") != 1 or o.get("kind") not in ("playlist", "library", "settings", "stats"):
             raise ValueError("not a Music + file")
         return o
 
@@ -180,7 +307,7 @@ class _PluginTransferPlayback:
         m.setAccessible(True)
         m.invoke(None, *args)
 
-    def _xfer_send_saved(self, path, caption, dialog=None, ents=None, plain=None):
+    def _xfer_send_saved(self, path, caption, dialog=None, ents=None, plain=None, mime=None):
         if ents:
             try:
                 self._xfer_send_entities(path, caption, ents, dialog)
@@ -202,7 +329,7 @@ class _PluginTransferPlayback:
             err = ""
             for m in opts:
                 try:
-                    strings = [path, path, caption or None, "application/octet-stream"]
+                    strings = [path, path, caption or None, mime or "application/octet-stream"]
                     args, long_done = [], False
                     for t in m.getParameterTypes():
                         tn = str(t.getName())
@@ -237,13 +364,7 @@ class _PluginTransferPlayback:
             o = obj() if callable(obj) else obj
             txt = json.dumps(o, separators=(",", ":"), ensure_ascii=False)
             ctx = self._xfer_ctx()
-            base = ctx.getExternalCacheDir() or ctx.getCacheDir()
-            dd = _cls("java.io.File")(base, "musicplus_send")
-            dd.mkdirs()
-            d = str(dd.getAbsolutePath())
-            with tolerated():
-                for f in os.listdir(d):
-                    os.remove(os.path.join(d, f))
+            d = fsio.cache_subdir(ctx, "musicplus_send", fresh=True)
             who = self._xfer_who(o.get("by"))
             if o.get("kind") == "playlist":
                 safe = "".join("_" if (c in '\\/:*?"<>|' or ord(c) < 32) else c
@@ -258,8 +379,7 @@ class _PluginTransferPlayback:
                 name = f"MusicPlus{stem}-{time.strftime('%Y-%m-%d')}{ext}"
                 cap = None
             path = os.path.join(d, name)
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(txt)
+            fsio.write_text(path, txt)
             return path, cap, name, o.get("archive") if o.get("kind") == "playlist" else None
         def finish(ok, why, where=None):
             self._bulletin((strings("sent_to_n", where) if where else strings("sent_to_saved_messages")) if ok
@@ -306,6 +426,9 @@ class _PluginTransferPlayback:
             with tolerated():
                 self._request_library_refresh()
             return strings("imported_n_settings_restart_the_app", n)
+        if o.get("kind") == "stats":
+            n = self._xfer_stats_merge(o.get("stats"))
+            return strings("imported_stats_n_tracks", n) if n else strings("nothing_to_import")
         if o.get("kind") == "playlist":
             tracks = self._xfer_tracks(o.get("tracks"))
             if not tracks:
@@ -356,9 +479,17 @@ class _PluginTransferPlayback:
         for c in list(o.get("chats") or [])[:2000]:
             with tolerated():
                 k = (int(c["d"]), int(c.get("t") or 0))
-                if k not in seen:
+                if k not in seen and k[0] > 0 and k[1] == 0:
                     seen.add(k)
-                    d["chats"].append({"d": k[0], "t": k[1], "n": str(c.get("n") or "")[:60], "a": acc})
+                    if not any(int(f.get("d", f.get("id", 0)) or 0) == k[0] for f in d["friends"]):
+                        d["friends"].append(dict({"d": k[0], "h": 0, "a": acc,
+                                             "n": str(c.get("n") or "")[:60] or strings("profile")},
+                                             **({"u": str(c["u"])[:64]} if c.get("u") else {})))
+                        nch += 1
+                elif k not in seen:
+                    seen.add(k)
+                    d["chats"].append(dict({"d": k[0], "t": k[1], "n": str(c.get("n") or "")[:60], "a": acc},
+                                             **({"u": str(c["u"])[:64]} if c.get("u") else {})))
                     nch += 1
         seen = {int(f.get("d", f.get("id", 0)) or 0) for f in d["friends"]}
         for f in list(o.get("friends") or [])[:2000]:
@@ -366,7 +497,9 @@ class _PluginTransferPlayback:
                 u = int(f["d"])
                 if u not in seen:
                     seen.add(u)
-                    d["friends"].append({"d": u, "h": int(f.get("h", 0) or 0), "a": acc, "n": str(f.get("n") or "")[:60]})
+                    un = str(f.get("u") or "")[:64]
+                    d["friends"].append(dict({"d": u, "h": 0 if un else int(f.get("h", 0) or 0), "a": acc, "n": str(f.get("n") or "")[:60]},
+                                             **({"u": un} if un else {})))
                     nfr += 1
         views = o.get("views")
         if isinstance(views, dict):
@@ -376,9 +509,13 @@ class _PluginTransferPlayback:
         self._artist_dirty = True
         self._lib_save()
         self._request_library_refresh()
+        nst = 0
+        with tolerated():
+            nst = self._xfer_stats_merge(o.get("stats")) if o.get("stats") else 0
+        extra = (" · " + strings("imported_stats_n_tracks", nst)) if nst else ""
         if not (npl or ntr or nch or nfr):
-            return strings("nothing_new_to_import")
-        return strings("imported_n_playlists_n_tracks_n", npl, ntr, nch, nfr)
+            return (strings("nothing_new_to_import") if not nst else strings("imported_stats_n_tracks", nst))
+        return strings("imported_n_playlists_n_tracks_n", npl, ntr, nch, nfr) + extra
 
     def _xfer_from_message(self, msg):
         f = self._msg_local_file(msg)
@@ -405,8 +542,7 @@ class _PluginTransferPlayback:
                 p = str(f.getAbsolutePath())
                 if os.path.getsize(p) > self._XFER_MAX_BYTES:
                     raise ValueError("too big")
-                with open(p, "r", encoding="utf-8-sig") as fh:
-                    o = self._xfer_parse(fh.read())
+                o = self._xfer_parse(fsio.read_text(p, "utf-8-sig"))
             except Exception:
                 run_on_ui_thread(lambda: self._bulletin(strings("this_isnt_a_music_backup"), True))
                 return
@@ -420,20 +556,27 @@ class _PluginTransferPlayback:
                 return
             if o.get("kind") == "settings":
                 what = ""
+            elif o.get("kind") == "stats":
+                what = strings("stats_for_n_tracks", len((o.get("stats") or {}).get("trk") or ()))
             elif o.get("kind") == "playlist":
                 what = strings("playlist_n_n_tracks", str(o.get("name") or strings("playlist"))[:60],
              len(o.get("tracks") or ()))
             else:
                 what = strings("n_playlists_n_chats_n_friends", len(o.get("playlists") or ()),
              len(o.get("chats") or ()), len(o.get("friends") or ()))
+                if (o.get("stats") or {}).get("trk"):
+                    what += "\n" + strings("stats_for_n_tracks", len(o["stats"]["trk"]))
             click = _proxy("org.telegram.ui.ActionBar.AlertDialog$OnButtonClickListener", "onClick")
             b = _jc("org.telegram.ui.ActionBar.AlertDialog$Builder")(act)
-            b.setTitle(strings("import_music_settings") if o.get("kind") == "settings" else strings("import_music_data"))
+            b.setTitle(strings("import_music_settings") if o.get("kind") == "settings"
+                       else strings("import_music_stats") if o.get("kind") == "stats" else strings("import_music_data"))
             who = self._xfer_who(o.get("by"))
             if who:
                 what += "\n" + strings("author_n", who)
             if o.get("kind") == "settings":
                 b.setMessage(strings("your_current_music_settings_will_be"))
+            elif o.get("kind") == "stats":
+                b.setMessage(what + "\n\n" + strings("stats_import_is_merged"))
             else:
                 b.setMessage(what + "\n\n" + strings("it_is_merged_with_your_library"))
             b.setPositiveButton(strings("import"), click(lambda d, w: self._bulletin(self._xfer_apply(o))))
@@ -451,6 +594,8 @@ class _PluginTransferPlayback:
             return run
         return [Text(text=strings("export_library"), icon="files_internal", accent=True,
        on_click=runner(lambda: self._xfer_send(self._xfer_library))),
+       Text(text=strings("export_stats"), icon="files_internal", accent=True,
+       on_click=runner(lambda: self._xfer_send(self._xfer_stats, "Stats", ".mpst"))),
        Text(text=strings("export_settings"), icon="filled_profile_settings", accent=True,
        on_click=runner(lambda: self._xfer_send(self._xfer_settings, "Settings", ".mpss"))),
        Divider(text=info)]
@@ -461,7 +606,7 @@ class _PluginTransferPlayback:
             with tolerated():
                 freed = self._tstore.clear() + self._sstore.clear()
                 with tolerated():
-                    os.remove(self._sstore.gone_path())
+                    fsio.remove(self._sstore.gone_path())
                 self._resolver.gone.clear()
                 self._chat_track_cache.clear()
                 self._msg_cache.clear()
@@ -874,7 +1019,28 @@ class _PluginTransferPlayback:
         self._finish_bulk_edit(mc, pl)
         return True
 
+    def _leave_fullscreen(self):
+        """Call before opening another screen: the Fullscreen page and the sheet would cover it."""
+        ed = getattr(self, "_editor", None)
+        under = getattr(ed, "_under", None)
+        if under is not None and getattr(under, "_lyr_full", None):
+            with tolerated():
+                ed.dialog.dismiss()  # the sheet over the tab's page goes with it
+            ed = under
+        st = getattr(ed, "_lyr_full", None)
+        if not st:
+            return
+        ed._over_full = False
+        try:
+            st["dlg"].dismiss()
+        finally:
+            if not getattr(ed, "tabmode", False):
+                ed.dialog.dismiss()
+
     def _show_in_chat(self, msg):
+        if self._is_storage_msg(msg):
+            self._bulletin(strings("from_storage_no_chat"))
+            return
         try:
             frag = get_last_fragment()
             did, mid = int(msg.getDialogId()), int(msg.getId())
@@ -890,6 +1056,7 @@ class _PluginTransferPlayback:
                         args.putLong("user_id", abs(did))
                     except Exception:
                         args.putInt("user_id", int(abs(did)))
+                    self._leave_fullscreen()
                     frag.presentFragment(find_class("org.telegram.ui.ProfileActivity")(args))
                     return
             args = jclass("android.os.Bundle")()
@@ -899,6 +1066,7 @@ class _PluginTransferPlayback:
             except Exception:
                 args.putInt(key, int(abs(did)))
             args.putInt("message_id", int(mid))
+            self._leave_fullscreen()
             frag.presentFragment(find_class("org.telegram.ui.ChatActivity")(args))
         except Exception:
             self._bulletin(strings("couldnt_open_the_chat"), error=True)
@@ -917,19 +1085,101 @@ class _PluginTransferPlayback:
             if topic:
                 args.putLong("thread_msg_id", topic)
                 args.putLong("topic_id", topic)
+            self._leave_fullscreen()
             frag.presentFragment(find_class("org.telegram.ui.ChatActivity")(args))
         except Exception:
             self._bulletin(strings("couldnt_open_the_chat"), error=True)
+
+    @staticmethod
+    def _fmt_size(n):
+        n = float(n)
+        for u in ("B", "KB", "MB", "GB"):
+            if n < 1024 or u == "GB":
+                return ("%d %s" % (n, u)) if u == "B" else ("%.1f %s" % (n, u))
+            n /= 1024.0
+
+    def _fwd_local_path(self, m):
+        with tolerated():
+            pth = self._local_path_for(int(m.getId()))
+            if not (pth and os.path.isfile(pth)):
+                pth = str(m.messageOwner.attachPath or "")
+            return pth if pth and os.path.isfile(pth) else ""
+        return ""
+
+    def _fwd_upload_local(self, msgs, peer):
+        """Send phone-only tracks (no Telegram message) to a chat as audio files."""
+        import mimetypes
+        sent = miss = 0
+        for m in msgs:
+            pth = self._fwd_local_path(m)
+            if not pth:
+                miss += 1
+                continue
+            mime = mimetypes.guess_type(pth)[0] or "audio/mpeg"
+            ok, _why = self._xfer_send_saved(pth, None, dialog=int(peer), mime=mime)
+            sent += 1 if ok else 0
+            miss += 0 if ok else 1
+        if sent:
+            self._bulletin(strings("fwd_uploading_n", sent))
+        if miss:
+            self._bulletin(strings("fwd_upload_missing_n", miss), error=True)
+
+    def _fwd_upload_dialog(self, local, rest, go):
+        total = 0
+        for m in local:
+            with tolerated():
+                total += os.path.getsize(self._fwd_local_path(m))
+        body = strings("fwd_upload_body", len(local), self._fmt_size(total))
+
+        def show():
+            fragment = get_last_fragment()
+            act = fragment.getParentActivity() if fragment is not None else None
+            if act is None:
+                go()
+                return
+            def tg():
+                b = _jc("org.telegram.ui.ActionBar.AlertDialog$Builder")(act)
+                click = _proxy("org.telegram.ui.ActionBar.AlertDialog$OnButtonClickListener", "onClick")
+                b.setTitle(strings("fwd_upload_title"))
+                b.setMessage(body)
+                b.setPositiveButton(strings("fwd_upload_choose"), click(lambda d, w: go()))
+                b.setNegativeButton(strings("cancel"), click(lambda d, w: None))
+                return b.create()
+            def an():
+                b = jclass("android.app.AlertDialog$Builder")(act)
+                click = _proxy("android.content.DialogInterface$OnClickListener", "onClick")
+                b.setTitle(strings("fwd_upload_title"))
+                b.setMessage(body)
+                b.setPositiveButton(strings("fwd_upload_choose"), click(lambda d, w: go()))
+                b.setNegativeButton(strings("cancel"), click(lambda d, w: None))
+                return b.create()
+            for build in (tg, an):
+                with tolerated():
+                    build().show()
+                    return
+            go()
+        run_on_ui_thread(show)
 
     def _pick_forward(self, msg, keep_caption=False):
         try:
             items = [m for m in (msg if isinstance(msg, (list, tuple)) else [msg]) if m is not None]
             if not items:
                 return
+            local = [m for m in items if self._is_storage_msg(m)]
+            if local and not getattr(self, "_fwd_confirmed", False):
+                def go():
+                    self._fwd_confirmed = True
+                    try:
+                        self._pick_forward(items, keep_caption)
+                    finally:
+                        self._fwd_confirmed = False
+                self._fwd_upload_dialog(local, len(items) - len(local), go)
+                return
             frag = get_last_fragment()
             lst = ArrayList()
             for m in items:
                 lst.add(m)
+            self._leave_fullscreen()
             alert = find_class("org.telegram.ui.Components.ShareAlert")(
           frag.getParentActivity(), lst, None, False, None, False)
             with tolerated():
@@ -940,6 +1190,36 @@ class _PluginTransferPlayback:
             frag.showDialog(alert)
         except Exception:
             self._bulletin(strings("couldnt_open_the_forward_picker"), error=True)
+
+    def _fwd_note_peer(self, peer):
+        """After a forward from our picker, open the destination chat (only when exactly one was chosen)."""
+        self.__dict__.setdefault("_fwd_peers", set()).add(int(peer))
+        if self.__dict__.get("_fwd_open_pending"):
+            return
+        self._fwd_open_pending = True
+
+        def go():
+            self._fwd_open_pending = False
+            peers = list(self.__dict__.get("_fwd_peers", ()))
+            self._fwd_peers = set()
+            if len(peers) != 1:
+                return
+            with tolerated():
+                alert = self.__dict__.get("_fwd_alert")
+                if alert is not None and bool(alert.isShowing()):
+                    alert.dismiss()
+            self._fwd_alert = None
+            with tolerated():
+                ed = self.__dict__.get("_editor")
+                if ed is not None and bool(ed.dialog.isShowing()):
+                    ed.dialog.dismiss()
+            with tolerated():
+                cur = get_last_fragment()
+                if cur is not None and "ChatActivity" in str(cur.getClass().getName()) \
+                        and int(cur.getDialogId()) == int(peers[0]):
+                    return
+            self._open_chat_scope(peers[0])
+        self._post(go, 800)
 
     def _install_forward_hook(self):
         SMH = find_class("org.telegram.messenger.SendMessagesHelper")
@@ -956,11 +1236,40 @@ class _PluginTransferPlayback:
                     if not bool(alert.isShowing()):
                         plugin._fwd_alert = None
                         return
-                    if len(param.args) == 12 and param.args[0] is not None:
-                        if not getattr(plugin, "_fwd_menu_opened", False):
-                            param.args[2] = Boolean.valueOf(True)
-                        if not getattr(plugin, "_fwd_keep_caption", False):
-                            param.args[3] = Boolean.valueOf(True)
+                    lst = param.args[0] if len(param.args) else None
+                    is_list = False
+                    with tolerated():
+                        is_list = lst is not None and "List" in str(lst.getClass().getName()) and int(lst.size()) > 0
+                    if is_list:
+                        with tolerated():
+                            p0 = next((a for a in param.args[1:] if type(a) is int), None)
+                            if p0 is not None:
+                                plugin._fwd_note_peer(p0)
+                        local, real = [], ArrayList()
+                        for i in range(int(lst.size())):
+                            mm = lst.get(i)
+                            if plugin._is_storage_msg(mm):
+                                local.append(mm)
+                            else:
+                                real.add(mm)
+                        if local:
+                            peer = next((a for a in param.args[1:] if type(a) is int), None)
+                            if peer is not None:
+                                sig = (int(peer), tuple(int(x.getId()) for x in local))
+                                last = getattr(plugin, "_fwd_last", None)
+                                now = time.time()
+                                if not (last and last[0] == sig and now - last[1] < 3.0):
+                                    plugin._fwd_last = (sig, now)
+                                    plugin._fwd_upload_local(local, peer)
+                                if int(real.size()) == 0:
+                                    param.setResult(0)
+                                    return
+                                param.args[0] = real
+                        if len(param.args) == 12:
+                            if not getattr(plugin, "_fwd_menu_opened", False):
+                                param.args[2] = Boolean.valueOf(True)
+                            if not getattr(plugin, "_fwd_keep_caption", False):
+                                param.args[3] = Boolean.valueOf(True)
         unhooks = self.hook_all_methods(SMH, "sendMessage", ForwardHook())
         if unhooks:
             self._hooks.extend(unhooks if isinstance(unhooks, list) else [unhooks])
@@ -989,6 +1298,12 @@ class _PluginTransferPlayback:
         with tolerated():
             if self._unavailable(m):
                 return
+        # Remember explicit downloads so a stall-skip never cancels something the user asked for.
+        with tolerated():
+            ud = self.__dict__.setdefault("_user_dl", set())
+            if len(ud) > 2000:
+                ud.clear()
+            ud.add(self._msg_key(m))
             FL = find_class("org.telegram.messenger.FileLoader")
             prio = int(getattr(FL, "PRIORITY_NORMAL", 1))
             FL.getInstance(int(m.currentAccount)).loadFile(m.getDocument(), m, prio, 0)

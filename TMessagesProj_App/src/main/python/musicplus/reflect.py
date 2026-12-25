@@ -6,43 +6,75 @@ from .safe import tolerated
 _MISSING = object()
 
 
+_FIELDS = {}
+_JCLS = {}
+
+
 def jcls(name: str) -> Optional[Any]:
+    cached = _JCLS.get(name, _MISSING)
+    if cached is not _MISSING:
+        return cached
     cls = find_class(name)
     if cls is None:
+        _JCLS[name] = None
         return None
     if hasattr(cls, "getDeclaredMethod"):
+        _JCLS[name] = cls
         return cls
     for attr in ("class_", "__javaclass__"):
         with tolerated():
             value = getattr(cls, attr)
             if hasattr(value, "getDeclaredMethod"):
+                _JCLS[name] = value
                 return value
     with tolerated():
-        loader = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getClassLoader()
-        return jclass("java.lang.Class").forName(name, True, loader)
+        if jclass is not None:
+            loader = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getClassLoader()
+            c = jclass("java.lang.Class").forName(name, True, loader)
+            _JCLS[name] = c
+            return c
+    _JCLS[name] = None
     return None
 
 
-def _read_declared(cls: Any, name: str, obj: Any) -> Any:
-    with tolerated():
-        handle = cls.getDeclaredField(name)
-        handle.setAccessible(True)
-        return handle.get(obj)
-    return _MISSING
+def _scan_field(cls: Any, name: str) -> Any:
+    cur = cls
+    while cur is not None:
+        with tolerated():
+            handle = cur.getDeclaredField(name)
+            handle.setAccessible(True)
+            return handle
+        cur = cur.getSuperclass()
+    return None
 
 
 def field(obj: Any, name: str) -> Any:
+    if obj is None:
+        return None
     cls = obj.getClass()
-    while cls is not None:
-        value = _read_declared(cls, name, obj)
-        if value is not _MISSING:
-            return value
-        cls = cls.getSuperclass()
+    key = (str(cls.getName()), name)
+    handle = _FIELDS.get(key, _MISSING)
+    if handle is _MISSING:
+        handle = _FIELDS[key] = _scan_field(cls, name)
+    if handle is None:
+        return None
+    with tolerated():
+        return handle.get(obj)
     return None
+
+
+_METHODS = {}
 
 
 def _find_method(obj: Any, name: str, argc: int) -> Optional[Any]:
     cls = obj.getClass()
+    key = (str(cls.getName()), name, argc)
+    if key not in _METHODS:
+        _METHODS[key] = _scan_method(cls, name, argc)
+    return _METHODS[key]
+
+
+def _scan_method(cls: Any, name: str, argc: int) -> Optional[Any]:
     while cls is not None:
         for method in cls.getDeclaredMethods():
             if method.getName() == name and method.getParameterCount() == argc:

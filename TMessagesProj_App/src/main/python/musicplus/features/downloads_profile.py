@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import threading
 import time
@@ -24,11 +25,14 @@ from ..helpers import _pm_list, _tl_resolve
 from ..compat import jarray, jbyte
 from ..android import _proxy
 from ..editor import _QueueEditor
-from ..sheets import _jc, _request_delegate
+from ..sheets import _jc
+from .. import tgnet
 from ..native_sheets import _ProgressSheet
 from .. import reflect
 from .. import availability as _avail
 from ..safe import report_exception, tolerated
+
+_OFFLINE_SCAN = 200
 
 
 class _PluginDownloadsProfile:
@@ -99,13 +103,13 @@ class _PluginDownloadsProfile:
         self._bulletin(strings("downloading_n_tracks", len(todo)) + (" · " + strings("n_unavailable", gone) if gone else ""))
 
     def _save_to_music(self, msgs):
-        msgs = self._dl_norm(msgs)
+        msgs = [m for m in self._dl_norm(msgs) if not self._is_storage_msg(m)]
         if not msgs:
             return
         if len(msgs) > 100:
             self._bulletin(strings("save_up_to_100_tracks_at"), error=True)
             return
-        pending = [m for m in msgs if not self._is_downloaded(m) and not self._unavailable(m)]
+        pending = [m for m in msgs if not self._is_storage_msg(m) and not self._is_downloaded(m) and not self._unavailable(m)]
         msgs = [m for m in msgs if not self._unavailable(m)]
         if not msgs:
             self._bulletin(strings("no_available_tracks_to_save"), error=True)
@@ -200,6 +204,11 @@ class _PluginDownloadsProfile:
         acc = int(msg.currentAccount)
         doc = msg.getDocument()
         cands = []
+        with tolerated():
+            if self._is_storage_msg(msg):
+                lp = self._local_path_for(int(msg.getId()))
+                if lp:
+                    cands.append(jclass("java.io.File")(lp))
         for fn in (lambda: FL.getInstance(acc).getPathToMessage(msg.messageOwner),
        lambda: FL.getPathToAttach(doc),
        lambda: FL.getPathToAttach(doc, True),
@@ -324,6 +333,89 @@ class _PluginDownloadsProfile:
                     return
         self._bulletin(text, error=error)
 
+    def _pp_upload_local(self, pairs, stopped, progress):
+        """Phone-only tracks can't be saved to a profile as they are: send each one to Saved Messages, wait until
+        Telegram has the file, and hand back the uploaded copy. pairs = [(index, local message)];
+        returns {index: uploaded MessageObject, or None when it couldn't be uploaded}."""
+        import mimetypes
+        UC = find_class("org.telegram.messenger.UserConfig")
+        acc = int(UC.selectedAccount)
+        me = int(UC.getInstance(acc).getClientUserId())
+        MO = find_class("org.telegram.messenger.MessageObject")
+        cache = self.__dict__.setdefault("_pp_up_cache", {})
+
+        def wrap(msg):
+            msg.dialog_id = me
+            return MO(acc, msg, False, False)
+        out, pending = {}, {}
+        t0 = int(time.time())
+        for idx, m in pairs:
+            pth = self._fwd_local_path(m)
+            if not pth:
+                out[idx] = None
+                continue
+            key = (pth, int(os.path.getsize(pth)))
+            if key in cache:
+                with tolerated():
+                    out[idx] = wrap(cache[key])
+                    continue
+            ok, _why = self._xfer_send_saved(pth, None, dialog=me, mime=mimetypes.guess_type(pth)[0] or "audio/mpeg")
+            if ok:
+                pending[idx] = key
+            else:
+                out[idx] = None
+            time.sleep(0.3)
+        total = len(pending)
+        controller = _jc("org.telegram.messenger.MessagesController").getInstance(acc)
+        deadline = time.time() + 1800
+        while pending and not stopped() and time.time() < deadline:
+            progress(strings("pp_upload_progress", total - len(pending), total))
+            with tolerated():
+                self._pp_log("waiting for %d upload(s) to reach Telegram" % len(pending))
+            time.sleep(2.5)
+            req = _jc("org.telegram.tgnet.TLRPC$TL_messages_getHistory")()
+            req.peer = controller.getInputPeer(me)
+            req.limit = min(100, 2 * total + 15)
+            res, err = self._pm_rpc(acc, req, stopped, timeout=15.0, retries=1)
+            if err is not None or res is None:
+                continue
+            for msg in list(res.messages.toArray()):
+                with tolerated():
+                    doc = getattr(getattr(msg, "media", None), "document", None)
+                    if doc is None or int(msg.date) < t0 - 30 or int(msg.id) <= 0:
+                        continue
+                    names = {str(getattr(a, "file_name", "") or "") for a in list(doc.attributes.toArray())}
+                    for idx, key in list(pending.items()):
+                        if os.path.basename(key[0]) in names and int(doc.size) == key[1]:
+                            cache[key] = msg
+                            out[idx] = wrap(msg)
+                            pending.pop(idx)
+                            break
+        for idx in pending:
+            out[idx] = None
+        progress(strings("starting"))
+        return out
+
+    def _pp_upload_sheet(self, act, pairs, cancel):
+        """Waiting sheet for the upload step: says what is happening, with Cancel and In background."""
+        total = 0
+        for _i, m in pairs:
+            with tolerated():
+                total += os.path.getsize(self._fwd_local_path(m))
+        holder = {"sh": None}
+
+        def show():
+            with tolerated():
+                sh = _ProgressSheet(self, act)
+                sh.show_progress(strings("pp_upload_title"), cancel, force=True, on_background=lambda: None,
+                                 note=strings("pp_upload_note", len(pairs), self._fmt_size(total)))
+                holder["sh"] = sh
+        try:
+            run_on_ui_thread(show)
+        except Exception:
+            show()
+        return holder
+
     def _profile_apply(self, act, items, mode, name):
         items = list(items or [])
         msgs = [m for m in items if m is not None]
@@ -371,15 +463,40 @@ class _PluginDownloadsProfile:
                     sh.close()
                 self._profile_notify(text, error)
                 with tolerated():
-                    self._pp_pull(True)
+
+                    self._pp_stale = True
+                    self._pp_refresh_ui()
             try:
                 run_on_ui_thread(_u)
             except Exception:
                 _u()
         def work():
             try:
-                res = self._profile_run(msgs, mode, lambda: st["stop"], set_text)
-                text, error = self._profile_message(res, mode, missing)
+                run_msgs, miss2 = msgs, missing
+                locs = [(i, m) for i, m in enumerate(msgs) if self._is_storage_msg(m)]
+                if locs:
+                    def swap():
+                        old = st["sheet"]
+                        if old is not None:
+                            old.close()
+                        st["sheet"] = None
+                        h = self._pp_upload_sheet(act, locs, cancel)
+                        st["sheet"] = h["sh"]
+                    run_on_ui_thread(swap)
+                    up = self._pp_upload_local(locs, lambda: st["stop"], set_text)
+                    run_msgs = []
+                    for i, m in enumerate(msgs):
+                        if i not in up:
+                            run_msgs.append(m)
+                        elif up[i] is not None:
+                            run_msgs.append(up[i])
+                        else:
+                            miss2 += 1
+                if not run_msgs:
+                    finish(strings("no_tracks_available_to_set"), True)
+                    return
+                res = self._profile_run(run_msgs, mode, lambda: st["stop"], set_text)
+                text, error = self._profile_message(res, mode, miss2)
                 if res.get("missing") or res.get("failed"):
                     self._pp_log("RESULT: " + text)
                     run_on_ui_thread(lambda: self._pp_show_log("Profile music: " + text[:60], force=True))
@@ -507,6 +624,20 @@ class _PluginDownloadsProfile:
                 self._pp_log("VERIFY: said saved=%d, profile now has %d docs, of ours %d, missing=%d" % (
                     len(saved_ids), len(have), len(saved_ids & have), len(miss)))
                 res["missing"] = len(miss)
+                if miss and not stopped():
+
+                    self._pp_log("VERIFY: %d ignored; retrying in top-insert mode" % len(miss))
+                    for t in reversed([x for x in targets if x["id"] in saved_ids]):
+                        if stopped():
+                            break
+                        self._pm_save(acc, t["doc"], None, stopped, progress)
+                        time.sleep(0.4)
+                    time.sleep(1.0)
+                    now, e3 = self._pm_current(acc, lambda: False)
+                    if not e3:
+                        have = {int(x.id) for x in now}
+                        res["missing"] = len(saved_ids - have)
+                        self._pp_log("VERIFY 2: missing=%d" % res["missing"])
         return res
 
     def _pm_current(self, acc, stopped):
@@ -527,7 +658,10 @@ class _PluginDownloadsProfile:
         with tolerated():
             lg = getattr(self, "_pp_log", None)
             if lg:
-                lg("getSavedMusic class=%s" % cls.getName() if hasattr(cls, "getName") else "getSavedMusic class=%r" % (cls,))
+                ctor = "?"
+                with tolerated():
+                    ctor = "%08x" % (int(cls.constructor) & 0xFFFFFFFF)
+                lg("getSavedMusic class=%s ctor=%s" % (cls.getName() if hasattr(cls, "getName") else repr(cls), ctor))
         while True:
             if stopped():
                 raise RuntimeError("CANCELLED")
@@ -536,7 +670,7 @@ class _PluginDownloadsProfile:
             req.offset = int(offset)
             req.limit = int(limit)
             req.hash = 0
-            resp, err = self._pm_rpc(acc, req, stopped, progress=progress)
+            resp, err = self._pm_rpc(acc, req, stopped, timeout=15.0, retries=3, progress=progress, patient=True, max_flood=25)
             if err:
                 raise RuntimeError(err)
             page = _pm_list(getattr(resp, "documents", None))
@@ -957,6 +1091,8 @@ class _PluginDownloadsProfile:
             req.username = _UPDATE_CHANNEL
             res, err = self._pm_rpc(acc, req, stop, timeout=15.0, retries=1)
             if err is not None or res is None:
+                if force:
+                    self._update_dialog(strings("update_check_failed"))
                 return
             MCtl = _jc("org.telegram.messenger.MessagesController").getInstance(acc)
             MCtl.putChats(res.chats, False)
@@ -973,6 +1109,8 @@ class _PluginDownloadsProfile:
             req.hash = 0
             res, err = self._pm_rpc(acc, req, stop, timeout=15.0, retries=1)
             if err is not None or res is None or int(res.messages.size()) == 0:
+                if force:
+                    self._update_dialog(strings("update_check_failed"))
                 return
             self.set_setting("update_last", time.time())
             text = ""
@@ -1004,6 +1142,179 @@ class _PluginDownloadsProfile:
             pass
         finally:
             self._update_busy = False
+
+    _MT_ID = "aj_music_theme"
+    _MT_NAME = "Music Theme"
+
+    def _tint_mode_value(self):
+        with tolerated():
+            v = int(self.get_setting("tint_mode", -1))
+            if v in (0, 1, 2):
+                return v
+        return 1 if self.get_setting("dynamic_tint", False) else 0
+
+    def _find_plugin(self, plugin_id, name):
+        from com.exteragram.messenger.plugins import PluginsController
+        registry = PluginsController.getInstance().plugins
+        found = None
+        with tolerated():
+            found = registry.get(plugin_id)
+        if found is None:
+            for cand in list(registry.values().toArray()):
+                with tolerated():
+                    if str(getattr(cand, "id", "")) == plugin_id or str(getattr(cand, "name", "")) == name:
+                        return cand
+        return found
+
+    def _music_theme_plugin(self):
+        with tolerated():
+            return self._find_plugin(self._MT_ID, self._MT_NAME)
+        return None
+
+    def _music_theme_enabled(self):
+        """False when Music Theme is installed but switched off in exteraGram's plugin list. Unknown -> True."""
+        p = self._music_theme_plugin()
+        if p is None:
+            return False
+        for probe in (lambda: p.isEnabled(), lambda: p.isEnabled, lambda: p.enabled, lambda: p.getEnabled()):
+            with tolerated():
+                v = probe()
+                if v is not None:
+                    return bool(v)
+        return True
+
+    def _tint_mode_changed(self, value):
+        mode = int(value)
+        prev = 1 if self.get_setting("dynamic_tint", False) else 0
+        if mode == 2 and self._music_theme_plugin() is None:
+            # Not installed: keep the previous mode and offer the install.
+            with tolerated():
+                self.set_setting("tint_mode", prev, reload_settings=True)
+            self._music_theme_install_prompt()
+            return
+        self._tint_mode_apply(mode, reload=True)
+
+    def _tint_mode_apply(self, mode, reload=False):
+        """Switch the artwork tint mode: settings, engine and the bus. Also the entry point for Music Theme."""
+        mode = int(mode)
+        with tolerated():
+            self.set_setting("tint_mode", mode)
+        # Music + only runs its own tinting engine in "Tint player"; in "Tint Telegram theme" the
+        # engine is off so Music Theme samples the cover itself.
+        with tolerated():
+            self.set_setting("dynamic_tint", mode == 1)
+        with tolerated():
+            from .. import tint as _bus
+            _bus.set_mode(mode)
+        if reload:
+            with tolerated():
+                self.set_setting("tint_mode", mode, reload_settings=True)  # rebuild: animation row follows the mode
+
+    def _open_music_theme_settings(self, plugin_id=None):
+        plugin_id = plugin_id or self._MT_ID
+        def go():
+            errs = []
+            frag = get_last_fragment()
+            plugin = None
+            try:
+                plugin = self._find_plugin(plugin_id, self._MT_NAME)
+            except Exception as e:
+                errs.append("find: %s" % e)
+            if plugin is None or frag is None:
+                self._bulletin("Music Theme settings: plugin=%s fragment=%s" % (plugin is not None, frag is not None), error=True)
+                return
+            from com.exteragram.messenger.plugins import PluginsController
+            from com.exteragram.messenger.plugins.ui import PluginSettingsActivity
+            attempts = (
+                ("activity", lambda: frag.presentFragment(PluginSettingsActivity(plugin))),
+                ("controller", lambda: PluginsController.getInstance().openPluginSettings(plugin_id)),
+                ("activity-id", lambda: frag.presentFragment(PluginSettingsActivity(str(plugin_id)))),
+            )
+            for name, fn in attempts:
+                try:
+                    r = fn()
+                    if r is None or bool(r) is not False:
+                        return
+                    errs.append("%s: returned false" % name)
+                except Exception as e:
+                    errs.append("%s: %s" % (name, str(e)[:60]))
+            self._bulletin(("Music Theme settings failed: " + " | ".join(errs))[:200], error=True)
+        # let the click finish before pushing a new screen
+        try:
+            run_on_ui_thread(go, 120)
+        except Exception:
+            run_on_ui_thread(go)
+
+    def _announce_link(self, name):
+        acc = int(find_class("org.telegram.messenger.UserConfig").selectedAccount)
+        stop = lambda: False
+        req = _jc("org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername")()
+        req.username = _UPDATE_CHANNEL
+        res, err = self._pm_rpc(acc, req, stop, timeout=15.0, retries=1)
+        if err is not None or res is None:
+            return None
+        MCtl = _jc("org.telegram.messenger.MessagesController").getInstance(acc)
+        MCtl.putChats(res.chats, False)
+        MCtl.putUsers(res.users, False)
+        req = _jc("org.telegram.tgnet.TLRPC$TL_messages_getHistory")()
+        req.peer = MCtl.getInputPeer(-int(res.peer.channel_id))
+        req.offset_id = _UPDATE_MSG_ID + 1
+        req.add_offset = -1
+        req.limit = 3
+        req.max_id = 0
+        req.min_id = 0
+        req.offset_date = 0
+        req.hash = 0
+        res, err = self._pm_rpc(acc, req, stop, timeout=15.0, retries=1)
+        if err is not None or res is None:
+            return None
+        for i in range(int(res.messages.size())):
+            msg = res.messages.get(i)
+            if int(getattr(msg, "id", 0)) != _UPDATE_MSG_ID:
+                continue
+            text = str(getattr(msg, "message", "") or "")
+            m = re.search(r"^\s*" + re.escape(name) + r"\s*[:：]\s*v?(\d+(?:\.\d+)*)", text, re.M | re.I)
+            return self._update_link(msg, text, m.span(1)) if m else None
+        return None
+
+    def _music_theme_install_prompt(self):
+        box = {"url": None}
+
+        def fetch():
+            with tolerated():
+                box["url"] = self._announce_link(self._MT_NAME)
+        threading.Thread(target=fetch, daemon=True).start()
+
+        def install():
+            self._open_link(box["url"] or f"https://t.me/{_UPDATE_CHANNEL}/{_UPDATE_MSG_ID}")
+
+        def show():
+            title, msg = strings("music_theme_title"), strings("music_theme_install_msg")
+            with tolerated():
+                fragment = get_last_fragment()
+                act = fragment.getParentActivity() if fragment is not None else None
+                if act is None:
+                    return
+                for tg in (True, False):
+                    try:
+                        if tg:
+                            b = _jc("org.telegram.ui.ActionBar.AlertDialog$Builder")(act)
+                            click = _proxy("org.telegram.ui.ActionBar.AlertDialog$OnButtonClickListener", "onClick")
+                        else:
+                            b = jclass("android.app.AlertDialog$Builder")(act)
+                            click = _proxy("android.content.DialogInterface$OnClickListener", "onClick")
+                        b.setTitle(str(title))
+                        b.setMessage(str(msg))
+                        b.setPositiveButton(strings("install"), click(lambda d, w: install()))
+                        b.setNegativeButton(strings("not_now"), click(lambda d, w: None))
+                        b.create().show()
+                        return
+                    except Exception:
+                        continue
+        try:
+            run_on_ui_thread(show)
+        except Exception:
+            show()
 
     def _queue_prep(self, items, state):
         keys, desc = state.get("keys"), state.get("desc")
@@ -1144,11 +1455,47 @@ class _PluginDownloadsProfile:
 
     _PM_TRANSIENT = ("TIMEOUT", "-503", "-500", "INTERNAL", "RPC_CALL_FAIL", "RPC_MCGET_FAIL", "NETWORK", "CONNECTION")
 
-    def _pm_rpc(self, acc, req, stopped, timeout=10.0, retries=2, progress=None, on_result=None):
-        CM = find_class("org.telegram.tgnet.ConnectionsManager")
+    def _pm_wait_connected(self, acc, stopped, max_s=30.0):
+        pass
+        lg = getattr(self, "_pp_log", None)
+        try:
+            ok = tgnet.connected_states()
+            st = tgnet.conn_state(acc)
+            if st in ok:
+                return True
+            t0 = time.monotonic()
+            if lg:
+                lg("rpc waiting for connection (state=%d)" % st)
+            while time.monotonic() - t0 < max_s:
+                if stopped():
+                    return False
+                time.sleep(0.5)
+                st = tgnet.conn_state(acc)
+                if st in ok:
+                    if lg:
+                        lg("rpc connection up after %.1fs" % (time.monotonic() - t0))
+                    return True
+            if lg:
+                lg("rpc still not connected after %.0fs (state=%d), sending anyway" % (max_s, st))
+        except Exception:
+            return True
+        return False
+
+    def _pm_rpc(self, acc, req, stopped, timeout=10.0, retries=2, progress=None, on_result=None, patient=False, max_flood=None):
+        flags = 0
+        if patient:
+
+
+
+            with tolerated():
+                flags = tgnet.patient_flags()
         for attempt in range(retries + 1):
             if stopped():
                 return None, "CANCELLED"
+            if patient:
+                self._pm_wait_connected(acc, stopped)
+                if stopped():
+                    return None, "CANCELLED"
             box, ev = {"r": None, "e": None}, threading.Event()
             def cb(res, err, _b=box, _ev=ev):
                 if err is not None:
@@ -1176,18 +1523,20 @@ class _PluginDownloadsProfile:
                 if lg:
                     lg("  rpc %s SERIALIZE FAILED: %s" % (rname, str(e)[:200]))
                 return None, "SERIALIZE: " + str(e)[:80]
-            token = None
+            rpc_id = None
             try:
-                token = CM.getInstance(int(acc)).sendRequest(req, _request_delegate(cb))
+                rpc_id = tgnet.send(acc, req, cb, flags)
             except Exception as e:
                 return None, f"EXC: {str(e)[:80]}"
             if not ev.wait(timeout):
                 if lg:
-                    lg("  rpc %s TIMEOUT after %.1fs, no answer (Telegram silently waits out flood limits when saving too fast)" % (rname, time.monotonic() - t_rpc))
+                    st_now = "?"
                 with tolerated():
-                    if token is not None:
-                        CM.getInstance(int(acc)).cancelRequest(int(token), True)
-                if attempt < min(retries, 1) and not stopped():
+                    st_now = tgnet.conn_state(acc)
+                lg("  rpc %s TIMEOUT after %.1fs, no answer (connection state=%s)" % (rname, time.monotonic() - t_rpc, st_now))
+                with tolerated():
+                    tgnet.cancel(acc, rpc_id)
+                if attempt < (retries if patient else min(retries, 1)) and not stopped():
                     time.sleep(0.5)
                     continue
                 return None, "TIMEOUT"
@@ -1202,6 +1551,12 @@ class _PluginDownloadsProfile:
                     return box.get("x"), None
                 return box["r"], None
             m = re.search(r"FLOOD_WAIT_(\d+)", err)
+            if m:
+                self._pm_flood_until = time.monotonic() + min(int(m.group(1)) + 1, 3600)
+                if lg:
+                    lg("  rpc %s FLOOD_WAIT %ss" % (rname, m.group(1)))
+                if max_flood is not None and int(m.group(1)) > max_flood:
+                    return None, "FLOOD_WAIT_%s" % m.group(1)
             if m and attempt < retries:
                 secs = min(int(m.group(1)) + 1, 120)
                 end = time.time() + secs
@@ -1323,6 +1678,7 @@ class _PluginDownloadsProfile:
             self._bulletin(strings("couldnt_open_music_settings"), error=True)
 
     def _open_tg_player(self):
+        self._leave_fullscreen()
         frag = get_last_fragment()
         act = frag.getParentActivity() if frag is not None else None
         AP = find_class("org.telegram.ui.Components.AudioPlayerAlert")
@@ -1390,35 +1746,66 @@ class _PluginDownloadsProfile:
             self._resync_current(mc, pl)
         return snapshot
 
+    def _offline_queue(self, mc):
+        """Logical (play-order) queue as a list, or None when it can't be read."""
+        pl = self._get_playlist(mc) if mc is not None else None
+        if pl is None:
+            return None
+        shuffle_on, rev = self._read_order()
+        if shuffle_on:
+            sp = get_private_field(mc, "shuffledPlaylist")
+            return [sp.get(i) for i in range(sp.size())] if sp is not None else []
+        raw = [pl.get(i) for i in range(pl.size())]
+        return raw if rev else raw[::-1]
+
     def _offline_target(self, target):
+        """Decide what offline mode does with a play request.
+
+        None  -> let it through (not music, already downloaded, or a replay of the current track)
+        False -> refuse (explicit pick of a track that isn't on disk, or nothing downloaded is left)
+        msg   -> play this downloaded track instead (sequential next/previous/auto-advance)
+
+        _allow_remote only bypasses queue lock / instant-tap logic. It must NOT bypass this check:
+        the queue editor, queue resume and rebuilds all set it around their own playMessage calls.
+        """
         try:
-            if not target.isMusic() or getattr(self, "_allow_remote", False):
+            if target is None or not target.isMusic() or self._is_downloaded(target):
                 return None
-            if self._is_downloaded(target):
+            if self._unavailable(target) and not self._offline_active():
                 return None
             mc = self._get_mc()
-            pl = self._get_playlist(mc) if mc is not None else None
             playing = self._playing_key(mc) if mc is not None else None
-            if pl is None or playing is None:
+            tk = self._msg_key(target)
+            if tk is not None and tk == playing:
                 return None
-            shuffle_on, rev = self._read_order()
-            if shuffle_on:
-                sp = get_private_field(mc, "shuffledPlaylist")
-                L = [sp.get(i) for i in range(sp.size())] if sp is not None else []
+            L = self._offline_queue(mc)
+            keys = [self._msg_key(m) if m is not None else None for m in (L or [])]
+            n = len(keys)
+            self._offline_why = "explicit"
+            remote = getattr(self, "_allow_remote", False) and not getattr(self, "_adv_busy", False)
+            if remote or playing is None or playing not in keys or tk not in keys:
+                return False
+            pidx, tidx = keys.index(playing), keys.index(tk)
+            d = tidx - pidx
+            wrap = False
+            with tolerated():
+                wrap = int(getattr(find_class("org.telegram.messenger.SharedConfig"), "repeatMode", 0)) == 1
+            if abs(d) == 1:
+                step = d
+            elif wrap and n > 2 and abs(d) == n - 1:
+                step = 1 if d < 0 else -1
             else:
-                raw = [pl.get(i) for i in range(pl.size())]
-                L = raw if rev else raw[::-1]
-            keys = [self._msg_key(m) if m is not None else None for m in L]
-            if playing not in keys or self._msg_key(target) not in keys:
-                return None
-            pidx, tidx = keys.index(playing), keys.index(self._msg_key(target))
-            if abs(tidx - pidx) != 1:
-                return None
-            step = tidx - pidx
+                return False
+            self._offline_why = "end"
             j = tidx
-            while 0 <= j < len(L):
-                if L[j] is not None and self._is_downloaded(L[j]):
-                    return L[j]
+            for _ in range(min(n, _OFFLINE_SCAN)):
+                if not 0 <= j < n:
+                    if not wrap:
+                        break
+                    j %= n
+                m = L[j]
+                if m is not None and self._is_downloaded(m):
+                    return m if self._msg_key(m) != playing else False
                 j += step
             return False
         except Exception:

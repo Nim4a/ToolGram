@@ -1,3 +1,5 @@
+import time
+
 from .compat import find_class, jclass
 from .safe import tolerated
 
@@ -30,6 +32,53 @@ def restricted_reason(reasons):
     return False
 
 
+_acc = {}
+_ACC_TTL = 20.0
+
+
+def _public(chat):
+    with tolerated():
+        if str(getattr(chat, "username", "") or "").strip():
+            return True
+    with tolerated():
+        for u in list(getattr(chat, "usernames", None) or ()):
+            if bool(getattr(u, "active", True)) and str(getattr(u, "username", "") or "").strip():
+                return True
+    return False
+
+
+def lost_access(chat):
+    """True when this chat can no longer serve files: banned/forbidden, or left a private chat."""
+    if chat is None:
+        return False
+    if "Forbidden" in _name(chat) or bool(getattr(chat, "kicked", False)):
+        return True
+    return bool(getattr(chat, "left", False)) and not _public(chat)
+
+
+def inaccessible(m):
+    """The track's account is logged out, or its chat was left / banned (private). Nothing can fetch it."""
+    try:
+        acc, did = int(m.currentAccount), int(m.getDialogId())
+    except Exception:
+        return False
+    key = (acc, did)
+    now = time.monotonic()
+    c = _acc.get(key)
+    if c is not None and now - c[0] < _ACC_TTL:
+        return c[1]
+    res = False
+    with tolerated():
+        if not bool(find_class("org.telegram.messenger.UserConfig").getInstance(acc).isClientActivated()):
+            res = True
+    if not res and did < 0:
+        with tolerated():
+            chat = find_class("org.telegram.messenger.MessagesController").getInstance(acc).getChat(-did)
+            res = lost_access(chat)
+    _acc[key] = (now, res)
+    return res
+
+
 def gone(m):
     if m is None:
         return False
@@ -51,7 +100,9 @@ def gone(m):
         doc = m.getDocument()
     if doc is None:
         return True
-    return _name(doc).lower().endswith("documentempty")
+    if _name(doc).lower().endswith("documentempty"):
+        return True
+    return inaccessible(m)
 
 
 def has_local_copy(m):

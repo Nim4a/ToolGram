@@ -1,21 +1,26 @@
 import json
+import os
 import time
 from .compat import Any, BasePlugin, BulletinHelper, Divider, Header, List, Selector, Switch, Text, find_class, get_last_fragment, jclass, run_on_ui_thread
 from .helpers import _PLUGIN_REF
 from .meta import _PLUGIN_VERSION
 from . import crashlog as _crashlog
+from . import perfmon as _perf
 from elyx import strings
 from .helpers import _fmt_time, _rd_index
 from .android import _cls, _proxies
 from .glass import _selector_sub
 from .mini_row import _MiniRows
 from .chat_card import _Card
+from .chat_multi import _ChatMulti
 from .tabs import _AJ_TAB_ID, _TAB_LABEL, _TabInjector
 from . import tab_sheet as _tab_sheet
 from . import md3_check as _md3_check
+from . import tint as _tint_bus
 from .telegram_io import _MsgResolver
 from .stores import _MessageIndex, _SongStore, _TrackCache, _TrackStore
 from .editor import _QueueEditor
+from .editor.swipe import swipe_labels as _swipe_labels
 from .native_sheets import _NativeSheet
 from .features.library_sync import _PluginLibrarySync
 from .features.sync_settings import _PluginSyncSettings
@@ -31,11 +36,21 @@ from .features.cover_cache import _PluginCoverCache
 from .features.queue_cache_search import _PluginQueueCacheSearch
 from .features.queue_resume import _PluginQueueResume
 from .features.undo_filters import _PluginUndoFilters
+from .features.cta import _PluginCta
+from .features.resume_guard import _PluginResumeGuard
+from .features.unavail import _PluginUnavail
+from .features.local_music import _PluginLocalMusic
+from .features.stats import _PluginStats, MOST_PLAYED_COUNTS
 from . import reflect
 from .safe import tolerated
 
 
 class SmartMusicQueue(
+    _PluginStats,
+    _PluginLocalMusic,
+    _PluginUnavail,
+    _PluginResumeGuard,
+    _PluginCta,
     _PluginUndoFilters,
     _PluginQueueCacheSearch,
     _PluginQueueResume,
@@ -58,6 +73,10 @@ class SmartMusicQueue(
                 ctx = find_class("org.telegram.messenger.ApplicationLoader").applicationContext
                 jclass("android.widget.Toast").makeText(ctx, str(text), 1 if error else 0).show()
         def _show():
+            with tolerated():
+                ed = self.__dict__.get("_editor")
+                if ed is not None and ed._sheet_bulletin(text, "error" if error else "info"):
+                    return
             with tolerated():
                 if get_last_fragment() is None:
                     _toast()
@@ -101,8 +120,20 @@ class SmartMusicQueue(
                     self.set_setting("locked_queue_behavior", 2)
                 self.set_setting("locked_queue_behavior_v3_migrated", True)
 
+    # debug build: time every Telegram hook this plugin installs
+    def hook_method(self, method, handler, *a, **kw):
+        name = ""
+        with tolerated():
+            name = str(method.getName())
+        return super().hook_method(method, _perf.wrap_hook(handler, name), *a, **kw)
+
+    def hook_all_methods(self, cls, name, handler, *a, **kw):
+        return super().hook_all_methods(cls, name, _perf.wrap_hook(handler, str(name)), *a, **kw)
+
     def on_plugin_load(self):
         _PLUGIN_REF["plugin"] = self
+        with tolerated():
+            _perf.install(self)
         self._hooks = []
         self._menu_ids = []
         self._active_filter = None
@@ -127,6 +158,17 @@ class SmartMusicQueue(
             _crashlog.install(self)
         self._migrate_locked_queue_behavior()
         with tolerated():
+            self._removed_load()
+        with tolerated():
+            if int(self.get_setting("tint_mode", -1)) not in (0, 1, 2):
+                self.set_setting("tint_mode", 1 if self.get_setting("dynamic_tint", False) else 0)
+        with tolerated():
+            if not self.get_setting("max_queue_steps_v2_migrated", False):
+                old = self.get_setting("max_queue_songs", None)
+                if old is not None:
+                    self.set_setting("max_queue_songs", {0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 5, 6: 6}.get(int(old), 3))
+                self.set_setting("max_queue_steps_v2_migrated", True)
+        with tolerated():
             if not self.get_setting("hq_thumbs_default_migrated", False):
                 self.set_setting("hq_thumbs", True)
                 self.set_setting("hq_thumbs_default_migrated", True)
@@ -147,12 +189,27 @@ class SmartMusicQueue(
         with tolerated():
             self._install_player_hooks()
         with tolerated():
+            self._install_resume_guard()
+        with tolerated():
             self._mini_rows = _MiniRows(self)
             self._mini_rows.install()
             self._mini_rows.install_theme_listener()
         with tolerated():
+            _tint_bus.set_probe(lambda: bool(self.get_setting("dynamic_tint", False)))
+            _tint_bus.set_mode(self._tint_mode_value())
+            _tint_bus.set_mode_setter(self._tint_mode_apply)
+            _tint_bus.set_alive(True)
+            jclass("java.lang.System").setProperty("aj.musicplus.alive", "1")
+        with tolerated():
+            # The library JSON is parsed and seeded on first use, which used to be the first track picked after a
+            # start (_name_queue). Do it once, shortly after load, while nothing is playing.
+            run_on_ui_thread(lambda: self._lib_data(), 4000)
+        with tolerated():
             self._chat_card = _Card(self)
             self._chat_card.install()
+        with tolerated():
+            self._chat_multi = _ChatMulti(self)
+            self._chat_multi.install()
         with tolerated():
             self._tab_init()
         with tolerated():
@@ -162,6 +219,7 @@ class SmartMusicQueue(
         with tolerated():
             self._drop_last_queue_data()
             self._rs_start()
+            self._st_start()
         with tolerated():
             self._rs_boot()
         with tolerated():
@@ -176,6 +234,8 @@ class SmartMusicQueue(
             self._install_playback_fx()
         with tolerated():
             self._install_playback_guards()
+        with tolerated():
+            self._lib_rebind_boot()
         with tolerated():
             self._prompt_restart_if_updated()
 
@@ -203,7 +263,15 @@ class SmartMusicQueue(
         System.setProperty(key, cur)
         if prev is None or str(prev) == cur:
             return
-        self._post(lambda: _tab_sheet.ask_restart(self, str(_PLUGIN_VERSION)), 1500)
+        ver = str(_PLUGIN_VERSION)
+        # resolve now, while this plugin instance's strings are still registered
+        texts = (
+            strings("update_restart_title"),
+            strings("update_restart_msg", ver),
+            strings("tab_restart_now"),
+            strings("tab_restart_later"),
+        )
+        self._post(lambda: _tab_sheet.ask_restart(self, ver, texts), 1500)
 
     def _sleep_h(self):
         h = getattr(self, "_sleep_handler", None)
@@ -494,6 +562,9 @@ class SmartMusicQueue(
         if ed is not None and getattr(ed, "tabmode", False):
             ed._cancelled = True
             with tolerated():
+                if ed.p.__dict__.get("_lyr_mini") is None:
+                    ed._lyr_mini_arm()
+            with tolerated():
                 ed.dialog.kill()
             if getattr(self, "_editor", None) is ed:
                 self._editor = None
@@ -522,17 +593,34 @@ class SmartMusicQueue(
 
     def on_plugin_unload(self):
         with tolerated():
+            _perf.uninstall()
+        with tolerated():
             _crashlog.uninstall()
+            with tolerated():
+                from . import memguard as _mg
+                _mg.stop()
         self._kept_editor = None
         with tolerated():
             if getattr(self, "_chat_card", None) is not None:
                 self._chat_card.stop()
                 self._chat_card = None
         with tolerated():
+            if getattr(self, "_chat_multi", None) is not None:
+                self._chat_multi.stop()
+                self._chat_multi = None
+        with tolerated():
             if getattr(self, "_mini_rows", None) is not None:
                 self._mini_rows.stop()
                 self._mini_rows = None
+        with tolerated():
+            _tint_bus.set_probe(None)
+            _tint_bus.set_mode_setter(None)
+            _tint_bus.set_alive(False)  # tells Music Theme before the subscriber list is cleared
+            jclass("java.lang.System").setProperty("aj.musicplus.alive", "0")
+            _tint_bus.release_theme()
+            del _tint_bus._subs[:]
         self._rs_stop()
+        self._st_stop()
         with tolerated():
             if getattr(self, "_xf", None) is not None:
                 self._xf.stop()
@@ -572,24 +660,57 @@ class SmartMusicQueue(
                 find_class("org.telegram.messenger.browser.Browser").openUrl(act, url)
         run_on_ui_thread(_go)
 
+    def _open_donate(self):
+        pass
+        def _go():
+            with tolerated():
+                from .sheets import _ActionSheet
+                act = get_last_fragment().getParentActivity()
+                _ActionSheet(self, act)._cta_donate_dialog()
+        run_on_ui_thread(_go)
+
+    def _check_update_rows(self):
+        cb = lambda *_a: self._update_schedule(True)
+        made = None
+        with tolerated():
+            made = Text(text=strings("check_for_updates"), icon="msg_retry", accent=True, on_click=cb)
+        if made is None:
+            with tolerated():
+                made = Text(text=strings("check_for_updates"), accent=True, on_click=cb)
+        return [made] if made is not None else []
+
     def _link_rows(self):
         rows = []
-        for text, icon, url in ((strings("channel_t_me_aj_plugins"), "msg_channel", "https://t.me/AJ_Plugins"),):
-            cb = lambda *_a, u=url: self._open_link(u)
+        from .features import cta as _c
+        items = [
+            (strings("channel_t_me_aj_plugins"), "msg_channel", lambda *_a: self._open_link(_c.TELEGRAM_URL)),
+            (strings("github_repo_row"), "msg_link", lambda *_a: self._open_link(_c.GITHUB_URL)),
+            (strings("donate_row"), "msg_gift_premium", lambda *_a: self._open_donate()),
+        ]
+        for text, icon, cb in items:
             if Text is not None:
+                made = None
                 with tolerated():
-                    rows.append(Text(text=text, icon=icon, accent=True, on_click=cb))
+                    made = Text(text=text, icon=icon, accent=True, on_click=cb)
+                if made is None:
+                    with tolerated():
+                        made = Text(text=text, accent=True, on_click=cb)
+                if made is not None:
+                    rows.append(made)
                     continue
             rows.append(Switch(key="link_" + icon, text=text, default=False,
-          on_change=lambda v, u=url: self._open_link(u) if v else None))
+          on_change=lambda v, f=cb: f() if v else None))
         return rows
 
-    _LIB_SECTION_DEFAULT_ORDER = ("playlists", "chats", "friends", "artists")
+    _LIB_SECTION_DEFAULT_ORDER = ("playlists", "recent", "chats", "friends", "local", "artists", "stats")
     _LIB_SECTION_LABELS = {
     "playlists": ("playlists", "saved_playlists"),
     "chats": ("chats", "music_saved_from_chats_and_topics"),
     "friends": ("friends", "profile_music_shortcuts"),
+    "local": ("local_music", "local_music_sub"),
     "artists": ("artists", "generated_from_your_cached_music"),
+    "recent": ("recently_played", "recently_played_sub"),
+    "stats": ("listening_stats", "listening_stats_sub"),
     }
 
     def _library_section_order(self):
@@ -603,7 +724,12 @@ class SmartMusicQueue(
         for item in requested:
             if item in allowed and item not in order:
                 order.append(item)
-        order.extend(item for item in allowed if item not in order)
+        for item in allowed:
+            if item not in order:
+                if item == "recent" and "playlists" in order:
+                    order.insert(order.index("playlists") + 1, item)
+                else:
+                    order.append(item)
         return order
 
     def _library_section_order_row(self):
@@ -656,8 +782,6 @@ class SmartMusicQueue(
                     if enabled:
                         tv.setOnClickListener(sh.Click(lambda v: cb()))
                         sh.ripple(tv, circle=True)
-                    else:
-                        tv.setAlpha(0.28)
                     return tv
                 def render():
                     sh.body.removeAllViews()
@@ -808,8 +932,167 @@ class SmartMusicQueue(
             show_dialog()
 
 
+    def _settings_text_row(self, label, icon, cb, key):
+        if Text is not None:
+            with tolerated():
+                return Text(text=label, icon=icon, accent=True, on_click=cb)
+        return Switch(key=key, text=label, default=False, on_change=lambda v, f=cb: f() if v else None)
+
+    def _local_music_row(self):
+        on = self._local_enabled()
+        label = strings("local_music_on") if on else strings("local_music_off")
+        return self._settings_text_row(label, "msg_music", self._local_toggle_from_settings, "local_music_toggle")
+
+    def _local_toggle_from_settings(self, *_args):
+        def run():
+            fragment = get_last_fragment()
+            act = fragment.getParentActivity() if fragment is not None else None
+            if self._local_enabled():
+                self._local_disable()
+                self._bulletin(strings("local_music_stopped"))
+            elif act is not None:
+                self._local_consent(act)
+        try:
+            run_on_ui_thread(run)
+        except Exception:
+            run()
+
+    def _excluded_folders_row(self):
+        return self._settings_text_row(
+            strings("local_excluded_folders_n", len(self._local_excluded())), "msg_list",
+            self._show_excluded_folders_dialog, "excluded_folders_open")
+
+    def _show_excluded_folders_dialog(self, *_args):
+        def show_dialog():
+            try:
+                fragment = get_last_fragment()
+                act = fragment.getParentActivity() if fragment is not None else None
+                if act is None:
+                    return
+                sh = _NativeSheet(act, strings("local_excluded_folders"), strings("local_excluded_folders_sub"))
+                def restore(path):
+                    self._local_restore_folder(path)
+                    self._bulletin(strings("restored_n_to_library", os.path.basename(path) or path))
+                    render()
+                def render():
+                    sh.body.removeAllViews()
+                    items = sorted(self._local_excluded())
+                    if not items:
+                        sh.body.addView(sh.text(strings("local_no_excluded_folders"), 16, sh.c_text, True, 17), sh.LP(-1, -2))
+                        sh.fit()
+                        return
+                    card = sh.card()
+                    for i, path in enumerate(items):
+                        if i:
+                            sh.divider(card, 68)
+                        row = sh.LL(act)
+                        row.setOrientation(0)
+                        row.setGravity(16)
+                        row.setPadding(sh.dp(16), sh.dp(10), sh.dp(8), sh.dp(10))
+                        col = sh.LL(act)
+                        col.setOrientation(1)
+                        col.addView(sh.text(os.path.basename(path) or path, 16, sh.c_text, single=True), sh.LP(-1, -2))
+                        col.addView(sh.text(path, 12, sh.c_sub, single=True), sh.LP(-1, -2))
+                        row.addView(col, sh.LP(0, -2, 1.0))
+                        row.addView(sh.text_button(strings("restore"), lambda p=path: restore(p)), sh.LP(-2, -2))
+                        card.addView(row, sh.LP(-1, -2))
+                    sh.fit()
+                render()
+                sh.primary_button(strings("done"), sh.dlg.dismiss)
+                sh.show()
+            except Exception:
+                self._bulletin(strings("couldnt_open_excluded_artists"), error=True)
+        try:
+            run_on_ui_thread(show_dialog)
+        except Exception:
+            show_dialog()
+
+    def _theming_rows(self):
+        mode = self._tint_mode_value()
+        rows = [
+            _selector_sub(
+                key="tint_mode",
+                text=strings("artwork_tint"),
+                default=mode,
+                subtext=strings("tint_mode_sub"),
+                items=[strings("tint_mode_off"), strings("tint_mode_player"), strings("tint_mode_telegram")],
+                on_change=self._tint_mode_changed,
+            ),
+        ]
+        if mode == 1:
+            # Only the per-view tinting engine animates; Off and Telegram theme have nothing to animate.
+            rows.append(_selector_sub(
+                key="queue_tint_anim",
+                text=strings("queue_color_animation"),
+                default=0,
+                subtext=strings("queue_color_animation_hint"),
+                items=[strings("queue_anim_auto"), strings("queue_anim_always"), strings("queue_anim_never")],
+            ))
+        if mode != 2:
+            return rows
+        installed = self._music_theme_plugin() is not None
+        off = installed and not self._music_theme_enabled()
+        label = (strings("music_theme_disabled") if off
+                 else strings("music_theme_settings") if installed else strings("install_music_theme"))
+        cb = (lambda *_a: self._open_music_theme_settings()) if installed else (lambda *_a: self._music_theme_install_prompt())
+        made = None
+        if Text is not None:
+            with tolerated():
+                made = Text(text=label, icon="msg_theme", accent=True, on_click=cb)
+            if made is None:
+                with tolerated():
+                    made = Text(text=label, accent=True, on_click=cb)
+        if made is None:
+            made = Switch(key="mt_link", text=label, default=False, on_change=lambda v, f=cb: f() if v else None)
+        rows.append(made)
+        return rows
+
+    # ---- Holiday scheduler: our own mock of Telegram's Theme.java (not read from Telegram) ----
+    @staticmethod
+    def _holiday_event(now=None) -> int:
+        """Mirror of Theme.getEventType(): 0 = New Year (Dec 24-31, Jan 1), 1 = Valentine's (Feb 14),
+        2 = Halloween (Oct 30 onward, Nov 1 before noon), -1 = none. Local time."""
+        import datetime
+        n = now or datetime.datetime.now()
+        m, d = n.month, n.day
+        if (m == 12 and 24 <= d <= 31) or (m == 1 and d == 1):
+            return 0
+        if m == 2 and d == 14:
+            return 1
+        if (m == 10 and d >= 30) or (m == 11 and d == 1 and n.hour < 12):
+            return 2
+        return -1
+
+    @staticmethod
+    def _holiday_animation_flag(now=None) -> bool:
+        """Mirror of Theme.canStartHolidayAnimation(): Telegram arms its snowfall on January 1 only
+        (month == Jan && day == 1 && hour <= 23)."""
+        import datetime
+        n = now or datetime.datetime.now()
+        return n.month == 1 and n.day == 1 and n.hour <= 23
+
+    def _snow_on(self) -> bool:
+        """Snow in the sheet: the 'Holiday Effects' switch (Auto) and the whole New Year window (Dec 24 - Jan 1).
+        Telegram itself only arms its own snowfall on Jan 1, but the sheet snows for the full window. Cached 60 s."""
+        try:
+            if not bool(self.get_setting("holiday_effects", True)):
+                return False
+        except Exception:
+            pass
+        now = time.monotonic()
+        c = self.__dict__.get("_snow_cache")
+        if c is not None and now - c[0] < 60.0:
+            return c[1]
+        val = False
+        with tolerated():
+            val = self._holiday_event() == 0
+        self._snow_cache = (now, bool(val))
+        return bool(val)
+
     def create_settings(self) -> List[Any]:
         settings = [
+       *([Text(text="Send performance report", on_click=lambda v: _perf.send_now())]
+         if hasattr(_perf, "send_now") else []),
        Header(text=strings("appearance")),
        Switch(
        key="move_tabs_to_top",
@@ -818,9 +1101,15 @@ class SmartMusicQueue(
        on_change=lambda v: setattr(self, "_kept_editor", None),
        ),
        Switch(
+       key="holiday_effects",
+       text=strings("holiday_effects"),
+       default=True,
+       subtext=strings("holiday_effects_auto"),
+       ),
+       Switch(
        key="glass_follow_tg",
        text=strings("follow_telegram_blur_glass"),
-       default=True,
+       default=False,
        ),
        Switch(
        key="sheet_expand_first",
@@ -856,25 +1145,31 @@ class SmartMusicQueue(
        items=[strings("n_dp", n) for n in (36, 42, 48, 56)],
        ),
        Switch(
-       key="dynamic_tint",
-       text=strings("artwork_tint"),
-       default=True,
-       subtext=strings("tints_the_player_with_the_tracks_artwork_color"),
-       ),
-       _selector_sub(
-       key="queue_tint_anim",
-       text=strings("queue_color_animation"),
-       default=0,
-       subtext=strings("queue_color_animation_hint"),
-       items=[strings("queue_anim_auto"), strings("queue_anim_always"), strings("queue_anim_never")],
-       ),
-       Switch(
        key="chat_music_card",
        text=strings("music_card_in_chats"),
        default=True,
        subtext=strings("music_card_in_chats_sub"),
        ),
        ]
+        settings.extend([Divider(), Header(text=strings("theming"))])
+        settings.extend(self._theming_rows())
+        settings.extend([
+       Divider(),
+       Header(text=strings("listening_stats")),
+       Switch(
+       key="listening_stats",
+       text=strings("listening_stats"),
+       default=True,
+       subtext=strings("listening_stats_sub"),
+       ),
+       _selector_sub(
+       key="most_played_count",
+       text=strings("most_played_count"),
+       default=2,
+       subtext=strings("most_played_count_sub"),
+       items=[strings("n_tracks", n) for n in MOST_PLAYED_COUNTS],
+       ),
+       ])
         settings.extend([
        Divider(),
        Header(text=strings("navigation")),
@@ -908,6 +1203,22 @@ class SmartMusicQueue(
        ),
        self._library_section_order_row(),
        self._excluded_artists_row(),
+       self._local_music_row(),
+       _selector_sub(
+       key="local_default_source",
+       text=strings("local_duplicates"),
+       default=0,
+       subtext=strings("local_duplicates_sub"),
+       items=[strings("local_source_both"), strings("local_source_local"), strings("local_source_tg")],
+       ),
+       _selector_sub(
+       key="local_small_max",
+       text=strings("local_small_setting"),
+       default=1,
+       subtext=strings("local_small_setting_sub"),
+       items=[strings("local_small_off")] + [strings("local_small_n", n) for n in (2, 3, 5, 10)],
+       ),
+       self._excluded_folders_row(),
        self._cache_clear_row(),
        Divider(),
        Header(text=strings("export_data")),
@@ -917,8 +1228,8 @@ class SmartMusicQueue(
        Selector(
        key="max_queue_songs",
        text=strings("max_queue_songs"),
-       default=2,
-       items=[strings("n_songs", 250), strings("n_songs", 500), strings("n_songs", 1000), strings("n_songs", 2000), strings("n_songs", 5000), strings("n_songs", 10000), strings("unlimited")],
+       default=3,
+       items=[strings("n_songs", 100), strings("n_songs", 250), strings("n_songs", 500), strings("n_songs", 1000), strings("n_songs", 2000), strings("n_songs", 5000), strings("unlimited")],
        ),
        Switch(
        key="resume_queue",
@@ -927,9 +1238,15 @@ class SmartMusicQueue(
        subtext=strings("offers_the_last_started_queue_up_to"),
        ),
        Switch(
+       key="download_on_like",
+       text=strings("download_on_like"),
+       default=False,
+       subtext=strings("download_on_like_sub"),
+       ),
+       Switch(
        key="resume_show_bar",
        text=strings("show_player_bar_on_start"),
-       default=True,
+       default=False,
        subtext=strings("show_player_bar_on_start_sub"),
        ),
        Switch(
@@ -973,11 +1290,21 @@ class SmartMusicQueue(
        ],
        ),
        Divider(),
+       Header(text=strings("swipe_actions")),
+       _selector_sub(key="swipe_queue_left", text=strings("swipe_queue_left_t"), default=1,
+       subtext=strings("swipe_actions_sub"), items=_swipe_labels("queue")),
+       _selector_sub(key="swipe_queue_right", text=strings("swipe_queue_right_t"), default=2,
+       items=_swipe_labels("queue")),
+       _selector_sub(key="swipe_lib_left", text=strings("swipe_lib_left_t"), default=3,
+       items=_swipe_labels("lib")),
+       _selector_sub(key="swipe_lib_right", text=strings("swipe_lib_right_t"), default=1,
+       items=_swipe_labels("lib")),
+       Divider(),
        Header(text=strings("network")),
        Selector(
        key="stall_timeout_v5",
        text=strings("stall_timeout"),
-       default=3,
+       default=0,
        items=[strings("state_off")] + [strings("n_seconds", n) for n in (5, 8, 12, 15)],
        ),
        Switch(
@@ -991,6 +1318,12 @@ class SmartMusicQueue(
        text=strings("preload_next_track"),
        default=True,
        subtext=strings("preload_next_track_sub"),
+       ),
+       Switch(
+       key="fp_gesture_handle",
+       text=strings("fp_gesture_handle"),
+       default=False,
+       subtext=strings("fp_gesture_handle_sub"),
        ),
        Switch(
        key="hq_thumbs",
@@ -1013,6 +1346,7 @@ class SmartMusicQueue(
        subtext=strings("checks_for_a_new_version_when"),
        on_change=lambda v: self._update_schedule(True) if v else None,
        ),
+       *self._check_update_rows(),
        Divider(),
        Header(text=strings("links")),
        *self._link_rows(),

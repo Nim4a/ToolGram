@@ -55,9 +55,21 @@ def _settle(tv, key, base):
         tv.setTextColor(_signed(base))
         tv.setAlpha(1.0)
         tv.setTranslationX(0.0)
+        tv.setTranslationY(0.0)
 
 
-def swap_text(tv, apply, shift_px, direction, run, animate=True):
+def _slide(tv, vertical, v, ms, interp=None, alpha=None):
+    a = tv.animate()
+    a = a.translationY(float(v)) if vertical else a.translationX(float(v))
+    if alpha is not None:
+        a = a.alpha(float(alpha))
+    a = a.setDuration(ms)
+    if interp is not None:
+        a = a.setInterpolator(interp)
+    return a
+
+
+def swap_text(tv, apply, shift_px, direction, run, animate=True, vertical=False):
     key = id(tv)
     g = _gen[key] = _gen.get(key, 0) + 1
     with tolerated():
@@ -87,12 +99,14 @@ def swap_text(tv, apply, shift_px, direction, run, animate=True):
         apply()
         with tolerated():
             tv.setTextColor(_signed(base & 0x00FFFFFF))
-            tv.setTranslationX(float(d * shift_px))
-            tv.animate().translationX(0.0).setDuration(IN_MS).setInterpolator(_interp()).start()
+            (tv.setTranslationY if vertical else tv.setTranslationX)(float(d * shift_px))
+            if vertical:
+                tv.setAlpha(0.0)
+            _slide(tv, vertical, 0.0, IN_MS, _interp(), 1.0 if vertical else None).start()
             _fade(tv, key, base, IN_MS, _interp())
 
     try:
-        tv.animate().translationX(float(-d * shift_px)).setDuration(OUT_MS).withEndAction(run(back)).start()
+        _slide(tv, vertical, -d * shift_px, OUT_MS, None, 0.0 if vertical else None).withEndAction(run(back)).start()
         _fade(tv, key, base & 0x00FFFFFF, OUT_MS)
     except Exception:
         apply()
@@ -106,3 +120,48 @@ def pop_in(v):
         v.setScaleX(0.86)
         v.setScaleY(0.86)
         v.animate().alpha(1.0).scaleX(1.0).scaleY(1.0).setDuration(POP_MS).setInterpolator(_interp()).start()
+
+
+def cross(outs, ins, apply, shift_px, run, direction=1):
+    g = _gen["cross"] = _gen.get("cross", 0) + 1
+    d = 1.0 if direction >= 0 else -1.0
+    sh = int(round(shift_px))
+    live = []
+    for v in list(outs) + list(ins):
+        with tolerated():
+            v.animate().cancel()
+    for v in outs:
+        with tolerated():
+            if int(v.getVisibility()) == 0 and int(v.getWidth()) > 0:
+                live.append(v)
+
+    def rest(vs):
+        for v in vs:
+            with tolerated():
+                v.setAlpha(1.0)
+                v.setTranslationY(0.0)
+
+    def back():
+        if _gen.get("cross") != g:
+            return
+        apply()
+        rest(outs)
+        for v in ins:
+            with tolerated():
+                v.setAlpha(0.0)
+                v.setTranslationY(float(d * sh))
+                _slide(v, True, 0.0, IN_MS, _interp(), 1.0).start()
+
+    if not live:
+        back()
+        return
+    try:
+        for i, v in enumerate(live):
+            a = _slide(v, True, -d * sh, OUT_MS, None, 0.0)
+            if i == 0:
+                a = a.withEndAction(run(back))
+            a.start()
+    except Exception:
+        apply()
+        rest(outs)
+        rest(ins)

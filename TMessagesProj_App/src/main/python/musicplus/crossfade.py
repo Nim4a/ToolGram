@@ -18,6 +18,11 @@ def _xf_gain(x, eq):
     return math.sin(x * math.pi / 2) if eq else x
 
 
+def _xf_room(x, on):
+    # With the equalizer boosting both overlapping tracks the sum can clip: dip ~1.2 dB mid-fade.
+    return 1.0 - 0.12 * math.sin(min(max(x, 0.0), 1.0) * math.pi) if on else 1.0
+
+
 _XF_MUTE = None
 
 
@@ -86,14 +91,14 @@ class _XfTail:
         self.done = True
         with tolerated():
             self.pl.releasePlayer(True)
-    def step(self, duck):
+    def step(self, duck, room=False):
         if self.done:
             return False
         k = self.left()
         if k <= 0 or time.monotonic() - self.t0 > self.ms / 1000.0 + 1.5:
             self.drop()
             return False
-        self.pl.setVolume(duck * self.v0 * _xf_gain(k, self.eq))
+        self.pl.setVolume(duck * self.v0 * _xf_gain(k, self.eq) * _xf_room(1.0 - k, room and self.eq))
         return True
 
 
@@ -124,7 +129,7 @@ class _XfHead:
         if k >= 1:
             self.apply(xf, 1.0)
             return False
-        self.apply(xf, _xf_gain(k, self.eq))
+        self.apply(xf, _xf_gain(k, self.eq) * _xf_room(k, xf.eq_on()))
         return True
 
 
@@ -192,6 +197,12 @@ class _Blend:
             return True
         except Exception:
             return False
+    def eq_on(self):
+        try:
+            e = getattr(self.p, "_eq", None)
+            return e is not None and bool(e.is_on())
+        except Exception:
+            return False
     def duck(self):
         return 0.2 if self.getn("audioFocus", 2, "i") == 1 else 1.0
     def cast(self):
@@ -210,7 +221,8 @@ class _Blend:
             return
         try:
             duck = self.duck()
-            self.tails = [t for t in self.tails if t.step(duck)]
+            room = self.eq_on()
+            self.tails = [t for t in self.tails if t.step(duck, room)]
             if self.head is not None and not self.head.step(self):
                 self.head = None
         except Exception:
@@ -304,6 +316,8 @@ class _Blend:
         self.took = 0
         msg = param.args[0]
         if msg is None or not msg.isMusic():
+            return
+        if not self.auto and not self.p._track_ready(msg):
             return
         now = param.thisObject.getPlayingMessageObject()
         if now is None or not now.isMusic() or self.cast() or not self.sec():

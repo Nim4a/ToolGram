@@ -1,13 +1,17 @@
+from bisect import bisect_right
 import json
 import threading
 import time
 from ..compat import jarray, jclass, jfloat, jint, run_on_ui_thread
 from elyx import strings
 from ..android import _anim_proxy, _cls, _dismiss_proxy, _mix, _proxy, _viewlong_proxy, _wide_px
-from ..lyrics import _LYR_RANK, _lyr_candidates, _lyr_fetch, _lyr_is_rtl, _lyr_word_ends
+from ..lyrics import _LYR_RANK, _lyr_candidates, _lyr_disk_put, _lyr_fetch, _lyr_is_rtl, _lyr_word_ends
 from ..lyrics_embedded import read as _lyr_embedded
+from .. import lyrics_live as _live
+from .. import lyrics_fx as _fx
 from ..glass import _hit
 from ..safe import tolerated
+from . import vazir as _vz
 
 
 class _QueueEditorLyricsScroll:
@@ -23,12 +27,48 @@ class _QueueEditorLyricsScroll:
         self.handler.post(self.lyr_run)
 
     def _lyr_tick(self):
+        self._lyr_alive = time.monotonic()
         with tolerated():
-            if self.tab != "lyrics" or not self.dialog.isShowing():
+            full = bool(self.__dict__.get("_lyr_full"))
+            if not full and (self.tab != "lyrics" or not self.dialog.isShowing()):
                 self._lyr_running = False
                 return
+            if self.tabmode and not full:
+                if not self._lyr_page_shown():
+
+                    if self.p.__dict__.get("_lyr_mini") is None:
+                        self._lyr_mini_arm()
+                    self.handler.postDelayed(self.lyr_run, 400)
+                    return
+                if self.p.__dict__.get("_lyr_mini") is not None:
+                    self.p._lyr_mini = None
             self._lyr_update()
-        self.handler.postDelayed(self.lyr_run, 80)
+        self.handler.postDelayed(self.lyr_run, self.__dict__.get("_lyr_ms", 80))
+
+    def _lyr_page_shown(self):
+        try:
+            r = self.root
+            if not (bool(r.isAttachedToWindow()) and bool(r.isShown())):
+                return False
+            rect = self.__dict__.get("_lyr_rect")
+            if rect is None:
+                rect = self._lyr_rect = _cls("android.graphics.Rect")()
+            if not bool(r.getGlobalVisibleRect(rect)):
+                return False
+            return int(rect.width()) * 2 >= int(r.getWidth())
+        except Exception:
+            return True
+
+    def _lyr_preload_next(self):
+        now = time.monotonic()
+        if now - self.__dict__.get("_lyr_pre_t", 0.0) < 1.5:
+            return
+        self._lyr_pre_t = now
+        with tolerated():
+            nm = self.p._native_next()
+            if nm is not None:
+                from ..lyrics_live import preload
+                preload(self.p, nm)
 
     def _lyr_set_status(self, text, tap=False):
         if not self.__dict__.get("_lyr_status_wired"):
@@ -38,62 +78,228 @@ class _QueueEditorLyricsScroll:
         self._lyr_status_tap = bool(tap and text)
         self.lyr_status.setClickable(self._lyr_status_tap)
         self.lyr_status.setPadding(self.dp(24), self.dp(14 if tap else 0), self.dp(24), self.dp(14 if tap else 0))
-        self.lyr_status.setText(text)
-        self.lyr_status.setVisibility(0 if text else 8)
+        loading = bool(text) and text == strings("loading_lyrics")
+        self.lyr_status.setText("" if loading else text)
+        self.lyr_status.setVisibility(0 if (text and not loading) else 8)
+        self._lyr_status_text = "" if loading else (text or "")
+        with tolerated():
+            self._lyr_dots_show(loading)
+        with tolerated():
+            self._lyr_full_msg()
+
+    def _lyr_center_in_sv(self, full, v, tries=0):
+        """Centre a view of the fullscreen root on the lyrics area (not on the whole screen)."""
+        sv, root = self.lyr_sv, full["root"]
+        if int(sv.getWidth()) <= 0 or int(root.getWidth()) <= 0:
+            if tries < 8:  # not laid out yet
+                self.handler.postDelayed(self.Run(lambda: self._lyr_center_in_sv(full, v, tries + 1)), 60)
+            return
+        a, b = jarray(jint)(2), jarray(jint)(2)
+        sv.getLocationOnScreen(a)
+        root.getLocationOnScreen(b)
+        cx = int(a[0]) - int(b[0]) + (int(sv.getWidth()) + int(sv.getPaddingLeft()) - int(sv.getPaddingRight())) / 2.0
+        cy = int(a[1]) - int(b[1]) + (int(sv.getHeight()) + int(sv.getPaddingTop()) - int(sv.getPaddingBottom())) / 2.0
+        v.setTranslationX(float(cx - int(root.getWidth()) / 2.0))
+        v.setTranslationY(float(cy - int(root.getHeight()) / 2.0))
+
+    def _lyr_full_recenter(self):
+        full = self.__dict__.get("_lyr_full")
+        if not full:
+            return
+        self._lyr_full_msg()
+        d = self.__dict__.get("_lyr_dots_v")
+        if d is not None and int(d["box"].getVisibility()) == 0 and d["box"].getParent() is not None:
+            self._lyr_center_in_sv(full, d["box"])
+
+    def _lyr_full_msg(self):
+        """Fullscreen: 'No lyrics found / tap to search' lives in the page (the editor's own status view is
+        hidden behind it), centred on the lyrics area."""
+        full = self.__dict__.get("_lyr_full")
+        v = self.__dict__.get("_lyr_msg_v")
+        text = self.__dict__.get("_lyr_status_text") or ""
+        if not (full and full.get("page") == "lyrics" and text):
+            if v is not None:
+                v.setVisibility(8)
+                if not full and v.getParent() is not None:
+                    v.getParent().removeView(v)
+            return
+        root, dp = full["root"], self.dp
+        if v is None:
+            v = self._lyr_msg_v = _cls("android.widget.TextView")(self.act)
+            v.setGravity(17)
+            v.setTextSize(2, 17.0)
+            v.setPadding(dp(24), dp(14), dp(24), dp(14))
+            v.setOnClickListener(self.Click(
+                lambda x: self._lyr_search_dialog() if self.__dict__.get("_lyr_status_tap") else None))
+        par = v.getParent()
+        if par is None or not par.equals(root):
+            if par is not None:
+                par.removeView(v)
+            root.addView(v, _cls("android.widget.FrameLayout$LayoutParams")(-2, -2, 17))
+        color = int(self.lyr_status.getCurrentTextColor())
+        if full.get("pal"):
+            color = self._lyr_argb(full["pal"]["sub"])
+        v.setTextColor(color)
+        v.setText(text)
+        v.setClickable(bool(self.__dict__.get("_lyr_status_tap")))
+        with tolerated():
+            v.setMaxWidth(int(int(self.lyr_sv.getWidth()) * 0.85) or dp(280))
+        v.setVisibility(0)
+        self._lyr_center_in_sv(full, v)
+
+    def _lyr_dots_show(self, on):
+        """Three soft dots that breathe in turn. They fade in after a short pause, so a quick load never flashes."""
+        self._lyr_dots_want = bool(on)  # what the loader asked for; the fullscreen page may hold it back
+        full = self.__dict__.get("_lyr_full")
+        if on and full and full.get("page") != "lyrics":
+            on = False
+        d = self.__dict__.get("_lyr_dots_v")
+        if not on:
+            if d is not None:
+                for an in d["anims"]:
+                    an.cancel()
+                d["anims"] = []
+                d["box"].animate().cancel()
+                d["box"].setVisibility(8)
+            return
+        if d is None:
+            ctx = self.act
+            box = _cls("android.widget.LinearLayout")(ctx)
+            box.setOrientation(0)
+            dots = []
+            for _ in range(3):
+                v = _cls("android.view.View")(ctx)
+                bg = _cls("android.graphics.drawable.GradientDrawable")()
+                bg.setShape(1)
+                v.setBackground(bg)
+                lp = _cls("android.widget.LinearLayout$LayoutParams")(self.dp(6), self.dp(6))
+                lp.setMargins(self.dp(4), 0, self.dp(4), 0)
+                box.addView(v, lp)
+                dots.append((v, bg))
+            d = self._lyr_dots_v = {"box": box, "dots": dots, "anims": []}
+        box = d["box"]
+        par = full["root"] if full else self.lyr_status.getParent()  # fullscreen: the status view stays behind it
+        if par is not None and (box.getParent() is None or not box.getParent().equals(par)):
+            if box.getParent() is not None:
+                box.getParent().removeView(box)
+            par.addView(box, _cls("android.widget.FrameLayout$LayoutParams")(-2, -2, 17))
+        if full:  # centred on the lyrics area, not on the whole screen
+            self._lyr_center_in_sv(full, box)
+        else:
+            box.setTranslationY(float(self.lyr_status.getTranslationY()))
+        color = int(self.lyr_status.getCurrentTextColor())
+        if full and full.get("pal"):
+            color = self._lyr_argb(full["pal"]["sub"])
+        for an in d["anims"]:
+            an.cancel()
+        d["anims"] = []
+        PVH = _cls("android.animation.PropertyValuesHolder")
+        OA = _cls("android.animation.ObjectAnimator")
+        ease = _cls("android.view.animation.AccelerateDecelerateInterpolator")()
+        for i, (v, bg) in enumerate(d["dots"]):
+            bg.setColor(color)
+            v.setAlpha(0.28)
+            an = OA.ofPropertyValuesHolder(v, jarray(PVH)([
+                PVH.ofFloat("alpha", jarray(jfloat)([0.28, 0.95])),
+                PVH.ofFloat("scaleX", jarray(jfloat)([0.7, 1.15])),
+                PVH.ofFloat("scaleY", jarray(jfloat)([0.7, 1.15]))]))
+            an.setDuration(560)
+            an.setRepeatCount(-1)
+            an.setRepeatMode(2)
+            an.setInterpolator(ease)
+            an.setStartDelay(i * 190)
+            an.start()
+            d["anims"].append(an)
+        box.setAlpha(0.0)
+        box.setVisibility(0)
+        box.animate().alpha(1.0).setStartDelay(280).setDuration(260).start()
 
     def _lyr_update(self):
+        self._lyr_ms = 250 if self._pev_ok() else 80
         mc, pm = self._mini_playing()
         if pm is None:
             if self.lyr_key is not None:
                 self.lyr_key = None
                 self.lyr_data = None
+                self._lyr_sel_reset()
                 self.lyr_col.removeAllViews()
             self.lyr_free = False
             self._lyr_btn_show(False)
             self._lyr_set_status(strings("nothing_is_playing"))
             return
         key = self._key(pm)
+        if self.__dict__.get("_lyr_full"):
+            self._lyr_full_sync(pm, key, mc)
         if key != self.lyr_key:
             self._lyr_load(key, pm)
             return
         data = self.lyr_data
+        if data is not None:
+            self._lyr_preload_next()
         if not data or data["kind"] == "plain":
             if self.lyr_free or self.lyr_btn_vis:
                 self.lyr_free = False
                 self._lyr_btn_show(False)
             return
         dur = float(pm.getDuration())
+        if dur <= 0:
+            return  # duration not known yet (app resume / fresh load): position 0 would jump to the first empty line
         pr = float(pm.audioProgress)
+        paused = bool(mc.isMessagePaused())
+        self._lyr_ms = (1000 if self._pev_ok() else 250) if paused else 80
         if self.lyr_stale:
-            if pr == self.lyr_stale and not bool(mc.isMessagePaused()):
+            if pr == self.lyr_stale and not paused:
                 pr = 0.0
             else:
                 self.lyr_stale = 0.0
         pos = int(pr * dur * 1000) - int(getattr(self, "lyr_off", 0))
         lines = data["lines"]
-        idx = -1
-        for i, l in enumerate(lines):
-            if l["t"] <= pos:
-                idx = i
-            else:
-                break
+        ts = data.get("_ts")
+        if ts is None or len(ts) != len(lines):
+            ts = data["_ts"] = [l["t"] for l in lines]
+        idx = bisect_right(ts, pos) - 1
         if idx != self.lyr_active:
             self._lyr_style_active(idx)
         self._lyr_follow_state()
         line = lines[idx] if idx >= 0 else None
-        if line and line["w"]:
-            wi = -1
-            for i, w in enumerate(line["w"]):
-                if w[0] <= pos:
-                    wi = i
-                else:
-                    break
+        fxs = _fx.active(self, idx)
+        if fxs:
+            _fx.reveal(self, idx, pos)
+        elif line and line["w"]:
+            wt = line.get("_wt")
+            if wt is None or len(wt) != len(line["w"]):
+                wt = line["_wt"] = [w[0] for w in line["w"]]
+            wi = bisect_right(wt, pos) - 1
             if wi != self.lyr_word:
                 self.lyr_word = wi
                 self._lyr_paint_words(idx, wi)
+        if not paused:
+            self._lyr_ms = self._lyr_next_ms(ts, line, idx, pos)
+            if fxs and fxs["shown"] < len(fxs["chars"]):
+                self._lyr_ms = min(self._lyr_ms, 60)
+
+    def _lyr_next_ms(self, ts, line, idx, pos):
+        # Sleep until the next line/word boundary instead of waking every 80 ms.
+        # Stays on the fast cadence unless playback events are hooked, and while the
+        # user is scrolling or selecting (follow/resync logic polls scroll state).
+        if not self._pev_ok() or self.lyr_free or self.lyr_touch or self.__dict__.get("lyr_sel_mode"):
+            return 80
+        nxt = None
+        if idx + 1 < len(ts):
+            nxt = ts[idx + 1]
+        if line and line["w"]:
+            wt = line.get("_wt")
+            if wt:
+                wi = bisect_right(wt, pos)
+                if wi < len(wt) and (nxt is None or wt[wi] < nxt):
+                    nxt = wt[wi]
+        if nxt is None:
+            return 250
+        return int(max(30, min(250, nxt - pos + 8)))
 
     def _lyr_dim(self, active=False):
-        return _mix(self.c_bg, self.c_text, 0.5 if active else 0.32)
+        full = bool(self.__dict__.get("_lyr_full"))
+        return _mix(self.lyr_cbg, self.lyr_ct, (0.62 if full else 0.5) if active else (0.46 if full else 0.32))
 
     def _lyr_load(self, key, pm):
         self.lyr_key = key
@@ -108,11 +314,12 @@ class _QueueEditorLyricsScroll:
         self.lyr_token += 1
         token = self.lyr_token
         pref = self._lyr_pref(key)
-        self.lyr_off = int(pref.get("off", 0) or 0)
+        self.lyr_off = int(pref["off"] if "off" in pref else self.p.get_setting("lyrics_off_all", 0) or 0)
         prefer = pref.get("src")
         self.lyr_free = False
         self._lyr_cancel_anim()
         self._lyr_btn_show(False)
+        self._lyr_sel_reset()
         self.lyr_col.removeAllViews()
         self.lyr_views = []
         if key in self.lyr_cache:
@@ -157,39 +364,63 @@ class _QueueEditorLyricsScroll:
         threading.Thread(target=work, daemon=True).start()
 
     def _lyr_apply(self, data):
+        self._lyr_sel_reset()
         self.lyr_data = data
         self.lyr_views = []
+        self._lyr_fx_dirty = set()
+        _fx.reset(self)
         self.lyr_col.removeAllViews()
         if not data:
             self._lyr_set_status(strings("no_lyrics_found") + "\n" + strings("lyrics_tap_to_search"), tap=True)
+            with tolerated():
+                self.lyr_tr = None
+                self._lyr_search_run(False)
             return
         self._lyr_set_status("")
         plain = data["kind"] == "plain"
         self.lyr_rtl = []
+        self.lyr_pers = []
         prev_rtl = False
         for i, l in enumerate(data["lines"]):
             text = l["text"] or ("" if plain else "♪")
             rtl = _lyr_is_rtl(text, prev_rtl)
             prev_rtl = rtl
             self.lyr_rtl.append(rtl)
-            tv = self._text(text, 16 if plain else 24, self.c_text if plain else self._lyr_dim(),
-          bold=not plain, gravity=5 if rtl else 3)
+            pers = (not plain) and _vz.has_arabic_script(text)
+            self.lyr_pers.append(pers)
+            tv = self._text(text, 16 if plain else 24, self.lyr_ct if plain else self._lyr_dim(),
+          bold=not plain, gravity=self._lyr_gravity(rtl))
             with tolerated():
                 tv.setTextDirection(4 if rtl else 3)
-            spare = 0 if plain else self.dp(24)
-            tv.setPadding(spare if rtl else 0, self.dp(6 if plain else 10), 0 if rtl else spare, self.dp(6 if plain else 10))
+            if _vz.has_arabic_script(text):
+                with tolerated():
+                    vtf = _vz.typeface(self.act, "regular" if plain else "bold")
+                    if vtf is not None:
+                        tv.setTypeface(vtf)
+            self._lyr_pad(tv, rtl, plain)
+            if (l["text"] or "").strip():
+                tv.setOnClickListener(self.Click(lambda v, k=i: self._lyr_row_click(k)))
+                tv.setOnLongClickListener(_viewlong_proxy()(lambda v, k=i: self._lyr_row_long(k)))
             if not plain:
-                tv.setOnClickListener(self.Click(lambda v, k=i: self._lyr_seek(k)))
                 tv.setPivotX(0.0)
                 tv.setAlpha(0.0)
-                tv.animate().alpha(float(self._lyr_target(i, -1)[0])).setDuration(320).setInterpolator(self._lyr_ease()).start()
+                if pers:
+                    tv.setTextColor(self._lyr_argb(self._lyr_fade(self._lyr_target(i, -1)[0])))
+                tv.animate().alpha(1.0 if pers else float(self._lyr_target(i, -1)[0])).setDuration(320).setInterpolator(self._lyr_ease()).start()
             self.lyr_col.addView(tv, self.LP(-1, -2))
             self.lyr_views.append(tv)
-        foot = self._text((strings("lyrics") + ": ") + data["src"], 11, self.c_sub, gravity=3)
-        foot.setPadding(0, self.dp(28), 0, self.dp(60))
+        foot = self._text((strings("lyrics") + ": ") + data["src"], 11, self.lyr_cs, gravity=17 if self._lyr_centered() else 3)
+        foot.setPadding(self.dp(12), self.dp(28), 0, self.dp(60))
         self.lyr_col.addView(foot, self.LP(-1, -2))
         self.lyr_sv.scrollTo(0, 0)
         self.lyr_last_y = 0
+        if self._lyr_full:
+            self._lyr_full["sizes"] = self._lyr_full_scale()
+        with tolerated():
+            self._lyr_tr_after_apply()
+        with tolerated():
+            if self.lyr_search_on:
+                self._lyr_search_run(False)
 
 
     @staticmethod
@@ -214,20 +445,48 @@ class _QueueEditorLyricsScroll:
             return 1.0, 1.045
         return max(0.42, 1.0 - 0.17 * d), 1.0
 
+    def _lyr_fade(self, a):
+        # Opaque stand-in for view alpha: blend the text colour into the background tint.
+        k = 0.46 if self.__dict__.get("_lyr_full") else 0.32
+        return _mix(self.lyr_cbg, self.lyr_ct, k * float(a))
+
+    def _lyr_is_pers(self, i):
+        p = getattr(self, "lyr_pers", ())
+        return 0 <= i < len(p) and bool(p[i])
+
     def _lyr_level(self, i, idx):
         views = self.lyr_views
         if not 0 <= i < len(views):
             return
         a, sc = self._lyr_target(i, idx)
+        if i in self.__dict__.get("lyr_sel", ()):
+            a, sc = 1.0, 1.0
+        hit = i in self._lyr_hit_set  # a search match is never dimmed
+        if hit:
+            a = 1.0
         tv = views[i]
         with tolerated():
             rtl = i < len(getattr(self, "lyr_rtl", ())) and self.lyr_rtl[i]
-            tv.setPivotX(float(int(tv.getWidth())) if rtl else 0.0)
+            tv.setPivotX(float(int(tv.getWidth())) / 2.0 if self._lyr_centered()
+                         else (float(int(tv.getWidth())) if rtl else 0.0))
             tv.setPivotY(float(int(tv.getHeight())) / 2.0)
+            pers = self._lyr_is_pers(i)
+            fxa = i == idx and _fx.on(self)
+            if fxa:
+                sc = 1.0  # overlay words are not scaled, so the line must not be either
             tv.animate().cancel()
-            tv.animate().alpha(float(a)).scaleX(float(sc)).scaleY(float(sc)).setDuration(380).setInterpolator(self._lyr_ease()).start()
+            an = tv.animate().alpha(1.0 if pers else float(a)).scaleX(float(sc)).scaleY(float(sc))
+            if fxa:
+                _fx.base_glow(self, tv, not _fx.usable(self, i))
+                self._lyr_fx_dirty.add(i)
+            elif i in self._lyr_fx_dirty:
+                self._lyr_fx_dirty.discard(i)
+                _fx.clear_extras(tv)
+            an.setDuration(380).setInterpolator(self._lyr_ease()).start()
+        if pers and i != idx and i not in self.__dict__.get("lyr_sel", ()):
+            self._lyr_color(i, self.lyr_ct if hit else self._lyr_fade(a))
 
-    def _lyr_color(self, i, to):
+    def _lyr_color(self, i, to, dur=320):
         views = self.lyr_views
         if not 0 <= i < len(views):
             return
@@ -240,7 +499,7 @@ class _QueueEditorLyricsScroll:
         try:
             cur = int(tv.getCurrentTextColor())
             an = jclass("android.animation.ObjectAnimator").ofArgb(tv, "textColor", jarray(jint)([jint(cur), jint(to)]))
-            an.setDuration(320)
+            an.setDuration(int(dur))
             an.setInterpolator(self._lyr_ease())
             self.lyr_coloranim[i] = an
             an.start()
@@ -253,11 +512,14 @@ class _QueueEditorLyricsScroll:
         self.lyr_word = -1
         views = self.lyr_views
         lines = self.lyr_data["lines"]
+        fxo = _fx._state(self)
+        fxo = fxo["idx"] if fxo else -1
         if 0 <= old < len(views):
-            if lines[old]["w"]:
-                views[old].setTextColor(self._lyr_argb(self.c_text))
-                views[old].setText(lines[old]["text"] or "♪")
-            self._lyr_color(old, self._lyr_dim())
+            if lines[old]["w"] and old != fxo:
+                views[old].setTextColor(self._lyr_argb(self.lyr_ct))
+                views[old].setText(self._lyr_line_cs(old, lines[old]["text"] or "♪"))
+            self._lyr_color(old, self.lyr_ct if (old in self.__dict__.get("lyr_sel", ()) or old in self._lyr_hit_set)
+                            else self._lyr_dim())
         near = set()
         for c in (old, idx):
             near.update(range(c - 4, c + 5))
@@ -267,11 +529,13 @@ class _QueueEditorLyricsScroll:
             return
         line = lines[idx]
         tv = views[idx]
-        if line["w"]:
+        if _fx.begin(self, idx):
+            self._lyr_color(idx, self._lyr_dim(True))  # bright words are drawn over the dim line
+        elif line["w"]:
             self._lyr_paint_words(idx, -1)
         else:
-            self._lyr_color(idx, self.c_text)
-        if not self.lyr_free:
+            self._lyr_color(idx, self.lyr_ct, 150)  # line-synced: a quick, plain highlight
+        if not self.lyr_free and not self.__dict__.get("lyr_sel_mode"):
             self._lyr_center(tv)
 
     def _lyr_max_scroll(self):
@@ -279,7 +543,8 @@ class _QueueEditorLyricsScroll:
 
     def _lyr_center(self, tv):
         with tolerated():
-            y = int(tv.getTop()) + int(tv.getHeight()) // 2 - self._usable_h(self.lyr_sv) // 2
+            # centre inside the area below the floating search bar (reserve is 0 while it is closed)
+            y = int(tv.getTop()) + int(tv.getHeight()) // 2 - self._usable_h(self.lyr_sv) // 2 - int(getattr(self, "_lyr_reserve", 0)) // 2
             self._lyr_scroll_to(y)
 
     def _lyr_cancel_anim(self):
@@ -312,6 +577,9 @@ class _QueueEditorLyricsScroll:
 
     def _lyr_touch(self, v, e):
         a = int(e.getActionMasked())
+        if self.__dict__.get("_lyr_full"):
+            with tolerated():
+                self._lyr_full_poke()  # a touch or scroll on the lyrics brings the fullscreen controls back
         if a == 0:
             self.lyr_touch, self.lyr_moved = True, False
             self.lyr_down_y = float(e.getRawY())
@@ -341,6 +609,14 @@ class _QueueEditorLyricsScroll:
         return abs(int(sv.getScrollY()) - want) <= usable * 0.22
 
     def _lyr_follow_state(self):
+        if self.__dict__.get("lyr_search_on") and self.__dict__.get("lyr_hits"):
+            if self.lyr_btn_vis:
+                self._lyr_btn_show(False)
+            return
+        if self.__dict__.get("lyr_sel_mode"):
+            if self.lyr_btn_vis:
+                self._lyr_btn_show(False)
+            return
         now = time.monotonic()
         y = int(self.lyr_sv.getScrollY())
         gliding = self.lyr_anim is not None and bool(self.lyr_anim.isRunning())
@@ -394,15 +670,27 @@ class _QueueEditorLyricsScroll:
             return
         self.lyr_inset = (pt, pb)
         self.lyr_status.setTranslationY((pt - pb) / 2.0)
+        with tolerated():
+            self._lyr_dots_v["box"].setTranslationY((pt - pb) / 2.0)
         lp = self.lyr_btn.getLayoutParams()
         lp.bottomMargin = pb + self.dp(14)
         self.lyr_btn.setLayoutParams(lp)
+        with tolerated():
+            bl = self.lyr_bar.getLayoutParams()
+            bl.bottomMargin = pb + self.dp(14)
+            self.lyr_bar.setLayoutParams(bl)
+        with tolerated():
+            sl = self.lyr_search_bar.getLayoutParams()
+            sl.topMargin = pt + self.dp(8)
+            self.lyr_search_bar.setLayoutParams(sl)
 
     def _lyr_paint_words(self, idx, wi):
+        if _fx.active(self, idx):
+            return
         line = self.lyr_data["lines"][idx]
         tv = self.lyr_views[idx]
         text = line["text"]
-        dim, full = int(self._lyr_dim(True)), int(self.c_text)
+        dim, full = int(self._lyr_dim(True)), int(self.lyr_ct)
         n = len(text)
         ends = _lyr_word_ends(line)
         sung = min(n, ends[min(wi, len(ends) - 1)]) if wi >= 0 and ends else 0
@@ -424,10 +712,10 @@ class _QueueEditorLyricsScroll:
                     sp.setSpan(FG(int(_mix(dim, full, f))), before, sung, 33)
                 if sung < n:
                     sp.setSpan(FG(dim), sung, n, 33)
-                tv.setText(sp)
+                tv.setText(self._lyr_line_cs(idx, sp))
             except Exception:
                 with tolerated():
-                    tv.setText(text)
+                    tv.setText(self._lyr_line_cs(idx, text))
                     tv.setTextColor(self._lyr_argb(full if sung else dim))
         if sung > before:
             try:
@@ -485,7 +773,7 @@ class _QueueEditorLyricsScroll:
                     self.H = self.dp(self.ROW_DP)
                     if self.tabmode:
                         lp = self.root.getLayoutParams()
-                        lp.width = _wide_px(self.act, 840) or -1
+                        lp.width = self._tab_w()
                         self.root.setLayoutParams(lp)
                     else:
                         self.h_max = int(sz[1] * 0.94)
@@ -502,6 +790,40 @@ class _QueueEditorLyricsScroll:
 
     def _sheet_w(self):
         return _wide_px(self.act, 600) or -1
+
+    def _tab_w(self):
+        """Tab mode: up to 840dp, but never wider than the pane that actually hosts us (tablet split layouts
+        are narrower than the window, and a wider child gets clipped on both sides)."""
+        cap = _wide_px(self.act, 840)
+        hw = 0
+        with tolerated():
+            hw = int(self.host_frame.getWidth())
+        if hw > 0:
+            return min(cap, hw) if cap else -1
+        return cap or -1
+
+    def _content_w(self):
+        with tolerated():
+            w = int(self.root.getWidth())
+            if w > 0:
+                return w
+        with tolerated():
+            hw = int(self.host_frame.getWidth()) if self.tabmode else 0
+            if hw > 0:
+                return min(hw, _wide_px(self.act, 840) or hw)
+        return (_wide_px(self.act, 840 if self.tabmode else 600)
+                or int(self.act.getResources().getDisplayMetrics().widthPixels))
+
+    def _fit_tab_w(self):
+        with tolerated():
+            if self.tabmode and self.root is not None:
+                lp = self.root.getLayoutParams()
+                w = self._tab_w()
+                if lp is not None and int(lp.width) != int(w):
+                    lp.width = w
+                    self.root.setLayoutParams(lp)
+                    if self.tab == "library":
+                        self.handler.post(self.Run(self._lib_render))
 
     def _calc_min_h(self) -> int:
         with tolerated():
@@ -639,8 +961,18 @@ class _QueueEditorLyricsScroll:
         else:
             self._animate_h(tgt)
 
+    def _q_sheet(self):
+        """The queue lives only in the player now (the fullscreen page has no queue sheet)."""
+        return None
+
+    def _q_held(self):
+        st = self._q_sheet()
+        return bool(st and st.get("q_held"))
+
     def _scroll_to_playing(self, attempt=0):
         self.queue_lazy_ready = True
+        if self._q_held():
+            return
         if self._current_row_visible():
             return
         if self.queue_load_pending:
@@ -662,6 +994,8 @@ class _QueueEditorLyricsScroll:
 
     def _follow_playing(self):
         self.queue_lazy_ready = True
+        if self._q_held():
+            return
         pos = self._playing_pos()
         if (getattr(self, "tab", "queue") == "queue" and not self.queue_load_pending
                 and 0 <= pos and self.win_start <= pos < self.win_end):
@@ -677,6 +1011,8 @@ class _QueueEditorLyricsScroll:
         return max(1, h - int(sv.getPaddingTop()) - int(sv.getPaddingBottom()))
 
     def _snap_to_playing_predraw(self):
+        if self._q_held():
+            return
         with tolerated():
             pos = self._playing_pos()
             if pos < 0 or pos < self.win_start or pos >= self.win_end:
@@ -695,6 +1031,17 @@ class _QueueEditorLyricsScroll:
             pd = _proxy("android.view.ViewTreeObserver$OnPreDrawListener", "onPreDraw", ret=True)(pre_draw)
             holder.append(pd)
             self.scroll.getViewTreeObserver().addOnPreDrawListener(pd)
+
+    def _q_restore_place(self, pos, offset):
+        holder = []
+
+        def pre_draw():
+            with tolerated():
+                self.scroll.getViewTreeObserver().removeOnPreDrawListener(holder[0])
+                self.scroll.scrollTo(0, max(0, int((pos - self.win_start) * self.H + offset)))
+            return True
+        holder.append(_proxy("android.view.ViewTreeObserver$OnPreDrawListener", "onPreDraw", ret=True)(pre_draw))
+        self.scroll.getViewTreeObserver().addOnPreDrawListener(holder[0])
 
     def _smooth_scroll_to_position(self, pos):
         with tolerated():
@@ -1166,10 +1513,9 @@ class _QueueEditorLyricsScroll:
             self._load_visible_covers()
             self._update_locate_visibility()
         try:
-            old = getattr(self, "_queue_scroll_check", None)
-            if old is not None:
-                self.handler.removeCallbacks(old)
-            self._queue_scroll_check = self.Run(self._maybe_load_queue_rows)
+            if getattr(self, "_queue_scroll_check", None) is None:
+                self._queue_scroll_check = self.Run(self._maybe_load_queue_rows)
+            self.handler.removeCallbacks(self._queue_scroll_check)
             if now - getattr(self, "_last_queue_check", 0.0) >= 0.04:
                 self._last_queue_check = now
                 self._maybe_load_queue_rows()
@@ -1179,7 +1525,7 @@ class _QueueEditorLyricsScroll:
 
     def _maybe_load_queue_rows(self):
         if (not self.queue_lazy_ready or self.queue_load_pending or
-       self.drag is not None or self.tab != "queue"):
+       self.drag is not None or (self.tab != "queue" and not self._q_sheet())):
             return
         with tolerated():
             y = int(self.scroll.getScrollY())
@@ -1410,7 +1756,91 @@ class _QueueEditorLyricsScroll:
                     done()
         step()
 
+    def _patch_rows(self, pi):
+        """Reorder the rows already on screen and slide them to their new places, instead of rebuilding the
+        list. False when there is too little to reuse: the caller then rebuilds as before."""
+        try:
+            count, n = len(self.rows), len(self.items)
+            if (self.tab != "queue" or not count or not n or count != len(self.row_refs) or self.drag is not None
+                    or self.__dict__.get("_fast_first") or not self.dialog.isShowing()
+                    or int(self.container.getChildCount()) != count):
+                return False
+            first = min(self.row_refs)
+            current = [self.row_refs[first + j] for j in range(count)]  # in on-screen order
+            old = {}
+            for j, R in enumerate(current):
+                old.setdefault(self._key(R["m"]), []).append((j, R))
+            start = max(0, min(first, n - count))
+            end = min(n, start + count + 1)
+            plan = [old[k].pop(0) if old.get(k) else None for k in self.keys[start:end]]
+            if sum(1 for p in plan if p) < count // 2:
+                return False
+            sy, vh, H = int(self.scroll.getScrollY()), int(self.scroll.getHeight()), self.H
+        except Exception:
+            return False
+        kept = {p[0] for p in plan if p}
+        children = []
+        for j, R in enumerate(current):
+            if j in kept:
+                children.append(R)
+            else:
+                self.container.removeView(R["row"])
+        self.win_start, self.win_end = start, end
+        self.row_refs, self.rows = {}, []
+        lo, hi = sy // H - 1, (sy + vh) // H + 1  # only rows seen before or after are animated
+        ease = self._lyr_ease()
+        for j, p in enumerate(plan):
+            i = start + j
+            if p is None:
+                row = self._make_row(i, self.items[i], pi)
+                self.container.addView(row, j, self.LP(-1, H))
+                children.insert(j, self.row_refs[i])
+                if lo <= j <= hi:
+                    row.setAlpha(0.0)
+                    row.animate().alpha(1.0).setDuration(220).start()
+                self.rows.append(row)
+                continue
+            was, R = p
+            row = R["row"]
+            if j >= len(children) or children[j] is not R:
+                at = next((x for x, c in enumerate(children) if c is R), None)
+                if at is not None:
+                    self.container.removeView(row)
+                    del children[at]
+                self.container.addView(row, j)
+                children.insert(j, R)
+            edges = (i == start, i == end - 1)
+            restyle = edges != (R["first"], R["last"])
+            R["first"], R["last"] = edges
+            R["idx_box"][0] = i
+            self.row_refs[i] = R
+            self.rows.append(row)
+            if restyle or self.sel_mode:
+                self._apply_sel(R)
+            if R["state"] == 2:
+                self.dl_cache[self.keys[i]] = 2  # already on disk: no need to look again
+            else:
+                self._apply_dl(R, self._dl_state(R["m"]))
+            self._style_row(i, pi)
+            if was != j and (lo <= j <= hi or lo <= was <= hi):
+                row.animate().cancel()
+                row.setAlpha(1.0)
+                row.setTranslationY(float((was - j) * H + row.getTranslationY()))
+                far = abs(was - j) > 1
+                # X too: the cancel above may have stopped a swipe that was still springing back
+                row.setTranslationZ(float(self.dp(3)) if far else 0.0)  # the moving track passes over the others
+                row.animate().translationX(0.0).translationY(0.0).translationZ(0.0).setDuration(280).setInterpolator(ease).start()
+        self._styled_playing = pi
+        self.queue_lazy_ready = True
+        self._ghost_render()
+        self._update_title()
+        self._prefetch_queue_neighbors()
+        self.handler.postDelayed(self.Run(self._load_visible_covers), 300)  # after the slide
+        return True
+
     def _refresh(self, reset_loaded_range=True, scroll_to=None):
+        patch = self.__dict__.pop("_patch_ok", False)
+        self._qs_sync()
         self.queue_data_token += 1
         self.__dict__.pop("_fade_rows", None)
         self.__dict__.pop("_row_budget", None)
@@ -1428,6 +1858,10 @@ class _QueueEditorLyricsScroll:
                 now = time.monotonic()
                 if sig == getattr(self, "_rf_sig", None) and now - getattr(self, "_rf_t", 0.0) < 1.5 \
              and int(self.container.getChildCount()) > 0:
+                    if self.row_refs:  # _reload zeroed the window; the rows are still there
+                        self.win_start = min(self.row_refs)
+                        self.win_end = self.win_start + len(self.rows)
+                        self.queue_lazy_ready = True
                     self._update_title()
                     return
                 self._rf_sig, self._rf_t = sig, now
@@ -1435,9 +1869,21 @@ class _QueueEditorLyricsScroll:
                 self._rf_sig = None
         else:
             self._rf_sig = None
-        if reset_loaded_range or self.win_end <= self.win_start:
+        if patch and self._patch_rows(pi):
+            return
+        keep = None
+        if self._q_held() and scroll_to is None:
+            with tolerated():
+                y = max(0, int(self.scroll.getScrollY()))
+                R = self.row_refs.get(min(self.row_refs) + y // self.H)
+                keep = (self.keys.index(self._key(R["m"])), y % self.H)
+        if keep:
+            self._choose_initial_loaded_range(keep[0])
+        elif reset_loaded_range or self.win_end <= self.win_start:
             self._choose_initial_loaded_range(pi)
         self.container.removeAllViews()
+        if keep:
+            self._q_restore_place(*keep)
         with tolerated():
             self.scroll.setFillViewport(False)
         self.rows = []
@@ -1457,7 +1903,6 @@ class _QueueEditorLyricsScroll:
                     return
                 revealed[0] = True
                 self._snap_to_playing_predraw()
-                self._fade_rows = True
                 self._queue_loading_hide()
                 self.handler.postDelayed(self.Run(self._load_visible_covers), 40)
             def _fill():
@@ -1558,6 +2003,7 @@ class _QueueEditorLyricsScroll:
         play_iv, play_pp = self._track_play_icon(lead, m, fallback=True)
         ov = self._track_overlays(lead)
         chk, badge, arrow, spin = ov["check"], ov["badge"], ov["arrow"], ov["spin"]
+        warn, bg = ov["warn"], ov["bg"]
         handle = self._drag_handle(strings("drag_to_reorder_track"))
         idx_box = [i]
         handle.setOnTouchListener(
@@ -1569,10 +2015,13 @@ class _QueueEditorLyricsScroll:
         row.addView(more, LP(self.dp(40), -1))
         row.setOnClickListener(self.Click(lambda v, mm=m: self._row_click(mm)))
         row.setOnLongClickListener(_viewlong_proxy()(lambda v, mm=m: self._row_long(mm, v)))
+        with tolerated():
+            self._swipe_attach(row, m, "queue", menu_cb=lambda mm=m: self._track_menu(mm, True),
+                               sel_cb=lambda mm=m: self._enter_sel(mm))
         R = {
        "play": play_iv, "play_pp": play_pp, "t1": t1, "info": info, "lead": lead,
        "art": art, "scrim": scrim, "cover": False, "badge": badge, "arrow": arrow,
-       "spin": spin, "state": -1, "m": m, "t2": t2, "check": chk, "more": more,
+       "warn": warn, "bg": bg, "spin": spin, "state": -1, "m": m, "t2": t2, "check": chk, "more": more,
        "row": row, "first": i == self.win_start, "last": i == self.win_end - 1,
        "idx_box": idx_box, "liked": base.get("liked"),
        }
@@ -1604,9 +2053,14 @@ class _QueueEditorLyricsScroll:
         if R["state"] == st:
             return
         R["state"] = st
-        R["badge"].setVisibility(8 if st in (2, 3) else 0)
+        R["badge"].setVisibility(8 if st == 2 else 0)
         R["arrow"].setVisibility(0 if st == 0 else 8)
         R["spin"].setVisibility(0 if st == 1 else 8)
+        if R.get("warn") is not None:
+            R["warn"].setVisibility(0 if st == 3 else 8)
+        if R.get("bg") is not None:
+            with tolerated():
+                R["bg"].setColor(-1754827 if st == 3 else self.c_accent)
 
     def _visible_queue_index_range(self, margin_rows=2):
         try:
@@ -1646,6 +2100,8 @@ class _QueueEditorLyricsScroll:
                     self._lib_dim_offline(R)
 
     def _refresh_dl(self):
+        if time.monotonic() - self.__dict__.get("_last_scroll_change", 0.0) < 0.6:
+            return  # disk checks can wait until the list stops
         if self.tab == "library":
             self._lib_refresh_dl()
             return
@@ -1793,6 +2249,64 @@ class _QueueEditorLyricsScroll:
                 self.handler.postDelayed(self.Run(lambda: self.lib_sv.scrollTo(0, sy)), 40)
         self.handler.postDelayed(self.Run(run), 200)
 
+    def _lib_center_cta(self, glyphs, title, text, button, fn):
+        """Big centered call-to-action filling the page: icon, title, text, one wide button."""
+        LL = jclass("android.widget.LinearLayout")
+        FL = jclass("android.widget.FrameLayout")
+        frame = FL(self.act)
+        try:
+            height = int(self.lib_sv.getHeight())
+        except Exception:
+            height = 0
+        if height <= 0:
+            try:
+                height = int(self.act.getResources().getDisplayMetrics().heightPixels) - self.dp(260)
+            except Exception:
+                height = self.dp(360)
+        with tolerated():
+            if self.lib_search_bar.getVisibility() == 0:
+                height -= self.dp(60)
+        height = max(self.dp(300), height)
+        frame.setMinimumHeight(height)
+        group = LL(self.act)
+        group.setOrientation(1)
+        group.setGravity(17)
+        group.setPadding(self.dp(32), 0, self.dp(32), self.dp(40))
+        with tolerated():
+            group.addView(self._glyph_icon(glyphs, self.c_sub, pad=8, size=64), self.LP(self.dp(72), self.dp(72)))
+        t = self._text(title, 20, self.c_text, bold=True, gravity=17, single=False)
+        tl = self.LP(-2, -2)
+        tl.setMargins(0, self.dp(14), 0, 0)
+        group.addView(t, tl)
+        d = self._text(text, 14, self.c_sub, gravity=17, single=False)
+        dl = self.LP(-2, -2)
+        dl.setMargins(0, self.dp(8), 0, self.dp(24))
+        group.addView(d, dl)
+        b = self._cta_button(button, True, fn)
+        b.setMinHeight(self.dp(52))
+        b.setPadding(self.dp(32), 0, self.dp(32), 0)
+        b.setTextSize(15.0)
+        group.addView(b, self.LP(-2, -2))
+        frame.addView(group, FL.LayoutParams(-1, height, 17))
+        self.lib_box.addView(frame, self.LP(-1, height))
+
+    def _lib_empty_state(self, text, height=240):
+        """Centered icon + one line of text for an empty tab, section or page."""
+        LL = jclass("android.widget.LinearLayout")
+        group = LL(self.act)
+        group.setOrientation(1)
+        group.setGravity(17)
+        group.setMinimumHeight(self.dp(height))
+        group.setPadding(self.dp(32), self.dp(16), self.dp(32), self.dp(16))
+        with tolerated():
+            icon = self._glyph_icon(("files_music", "msg_filled_data_music", "msg_music", "msg_media"),
+                                    self.c_sub, pad=4, size=40)
+            group.addView(icon, self.LP(self.dp(48), self.dp(48)))
+        lp = self.LP(-2, -2)
+        lp.setMargins(0, self.dp(8), 0, 0)
+        group.addView(self._text(text, 14, self.c_sub, gravity=17, single=False), lp)
+        self.lib_box.addView(group, self.LP(-1, -2))
+
     def _lib_empty_loading_view(self, subtitle):
         LL = jclass("android.widget.LinearLayout")
         FL = jclass("android.widget.FrameLayout")
@@ -1869,7 +2383,7 @@ class _QueueEditorLyricsScroll:
         k = "%d:%d" % tuple(key)
         cur = dict(d.pop(k, {}))
         cur.update(kw)
-        cur = {a: b for a, b in cur.items() if b not in (None, "", 0)}
+        cur = {a: b for a, b in cur.items() if b not in (None, "") and (b != 0 or a == "off")}  # 0 overrides "all"
         if cur:
             d[k] = cur
         while len(d) > 400:
@@ -1892,6 +2406,11 @@ class _QueueEditorLyricsScroll:
         auto = not pref.get("src")
         custom = self._lyr_custom_label(self.lyr_key)
         opts = [
+       (strings("lyrics_share_lines"), strings("lyrics_share_lines_sub"), False, self._lyr_sel_enter),
+       (strings("lyrics_translate"), strings("lyrics_translate_sub"), False, self._lyr_tr_menu, self._lyr_tr_label()),
+       (strings("lyrics_center"), strings("lyrics_center_sub"), False, self._lyr_toggle_center,
+        strings("state_on") if self._lyr_centered() else strings("state_off"), self._lyr_centered),
+       None,
        (strings("lyrics_source"), strings("lyrics_source_sub"), False, self._lyr_pick_source,
         cur if auto else cur),
        (strings("lyrics_search_edit"), strings("lyrics_search_edit_sub"), False, self._lyr_search_dialog, custom),
@@ -1901,6 +2420,8 @@ class _QueueEditorLyricsScroll:
        (strings("keep_screen_on_in_lyrics"), "", False, self._lyr_toggle_awake,
         strings("state_on") if self.p.get_setting("lyrics_keep_awake", True) else strings("state_off"),
         lambda: bool(self.p.get_setting("lyrics_keep_awake", True))),
+       (strings("lyrics_mini_line"), strings("lyrics_mini_line_sub"), False, self._lyr_pick_mini,
+        self._lyr_mini_label(_live.mini_mode(self.p))),
        ]
         if pref:
             opts += [None, (strings("lyrics_reset_track"), strings("lyrics_reset_track_sub"), True, self._lyr_reset_track)]
@@ -1919,9 +2440,51 @@ class _QueueEditorLyricsScroll:
         with tolerated():
             self.tab_pages["lyrics"].setKeepScreenOn(on)
 
+    def _lyr_mini_label(self, mode):
+        return strings({"off": "state_off", "auto": "lyrics_mini_auto"}.get(mode, "lyrics_mini_tab"))
+
+    def _lyr_pick_mini(self):
+        from ..sheets import _ActionSheet
+        cur = _live.mini_mode(self.p)
+        opts = []
+        for m in _live.MODES:
+            opts.append((self._lyr_mini_label(m), strings("lyrics_mini_auto_sub") if m == "auto" else "", False, (lambda mm=m: self._lyr_set_mini(mm)),
+                         "radio_on" if m == cur else "radio_off"))
+        _ActionSheet(self.p, self.act).show_sheet(strings("lyrics_mini_line"), self._title_of_key(), opts)
+
+    def _lyr_set_mini(self, mode):
+        self.p.set_setting("lyrics_mini_mode", mode)
+        self.p.set_setting("lyrics_mini_line", mode != "off")
+        if mode == "off":
+            self.p._lyr_mini = None
+        elif self.p.__dict__.get("_lyr_mini") is None:
+            self._lyr_mini_arm()
+
+    def _lyr_mini_arm(self):
+        pass
+        self.p._lyr_mini = None
+        with tolerated():
+            d = self.lyr_data
+            mode = _live.mini_mode(self.p)
+            full = self.__dict__.get("_lyr_full")
+            if mode == "auto":  # follows what was being viewed when the player was left
+                viewing = (full["page"] == "lyrics" if full else
+                           self.tab == "lyrics" or bool(self.p.__dict__.get("_left_lyrics")))
+            else:
+                viewing = bool(full) or self.tab == "lyrics"
+            if (mode == "off" or not viewing or not d
+                    or d["kind"] == "plain" or self.lyr_key is None):
+                return
+            mc, pm = self._mini_playing()
+            if pm is None or self._key(pm) != self.lyr_key:
+                return
+            from ..lyrics_live import build_state
+            self.p._lyr_mini = build_state((int(pm.getId()), int(pm.getDialogId())), d,
+                                           int(getattr(self, "lyr_off", 0)))
+
     def _lyr_reset_track(self):
         key = self.lyr_key
-        self._lyr_pref_put(key, src=None, off=0, q=None)
+        self._lyr_pref_put(key, src=None, off=0, q=None, tr=None)
         self.__dict__.setdefault("lyr_cands", {}).pop(key, None)
         self.lyr_off = 0
         self.lyr_cache.pop(key, None)
@@ -1942,6 +2505,11 @@ class _QueueEditorLyricsScroll:
         self._lyr_btn_show(False)
         self._lyr_apply(cand)
         self._lyr_pref_put(key, src=cand.get("id"), off=0)
+        with tolerated():
+            mc, pm = self._mini_playing()
+            if pm is not None and self._key(pm) == key:
+                t, a = self._lyr_query(pm, key)[:2]
+                threading.Thread(target=_lyr_disk_put, args=(t, a, cand.get("id"), cand), daemon=True).start()
 
     def _lyr_pick_source(self):
         key = self.lyr_key
@@ -1954,7 +2522,6 @@ class _QueueEditorLyricsScroll:
         mc, pm = self._mini_playing()
         if pm is None:
             return
-        self.p._bulletin(strings("lyrics_searching"))
         title, artist = self._lyr_query(pm, key)[:2]
         try:
             dur = int(pm.getDuration())
@@ -1965,25 +2532,30 @@ class _QueueEditorLyricsScroll:
             f = self.p._emb_file(pm)
             path = str(f.getAbsolutePath()) if f is not None else None
         online = self.p._net_ok()
+        state = {"cands": [], "pending": ["Unison", "LRCLIB", "NetEase", "Lyrics.ovh", "Genius"] if online else []}
+
+        def progress(cands, pending):
+            def show():
+                state["cands"], state["pending"] = cands, pending
+                if state.get("refill") is not None:
+                    state["refill"]()
+            run_on_ui_thread(show)
+
         def work():
             emb = _lyr_embedded(path) if path else None
             if emb is not None:
                 emb.setdefault("id", "local")
             try:
-                res = _lyr_candidates(title, artist, "", dur, emb, online)
+                res = _lyr_candidates(title, artist, "", dur, emb, online, progress)
             except Exception:
                 res = [dict(emb, note="")] if emb else []
-            def show():
-                if online:
-                    cached[key] = res
-                self._lyr_source_sheet(key, res)
-            run_on_ui_thread(show)
+                progress(res, [])
+            if online:
+                run_on_ui_thread(lambda: cached.__setitem__(key, res))
+        self._lyr_source_sheet(key, state["cands"], state)  # opens at once, rows fill in
         threading.Thread(target=work, daemon=True).start()
 
-    def _lyr_source_sheet(self, key, cands):
-        from ..sheets import _ActionSheet
-        if key != self.lyr_key:
-            return
+    def _lyr_source_rows(self, key, cands, pending):
         pref = self._lyr_pref(key)
         cur_id = pref.get("src")
         kinds = {"word": strings("lyrics_kind_word"), "line": strings("lyrics_kind_line"),
@@ -1992,7 +2564,7 @@ class _QueueEditorLyricsScroll:
             return "radio_on" if selected else "radio_off"
         opts = [(strings("lyrics_auto"), strings("lyrics_auto_sub"), False, self._lyr_reset_source,
                  radio(not cur_id))]
-        if not cands:
+        if not cands and not pending:
             opts.append((strings("lyrics_none_found"), "", False, lambda: None, "", None, None, True))
         for c in cands:
             if c.get("id") == "local":
@@ -2004,14 +2576,35 @@ class _QueueEditorLyricsScroll:
             opts.append((label, kinds.get(c.get("kind"), ""), False,
                          (lambda cc=c: self._lyr_use(cc)),
                          radio(bool(cur_id) and cur_id == c.get("id"))))
-        custom = self._lyr_custom_label(key)
+        def spinner(sheet, size):
+            bar = _cls("android.widget.ProgressBar")(self.act)
+            with tolerated():
+                bar.setIndeterminateTintList(_cls("android.content.res.ColorStateList").valueOf(self.c_accent))
+            return bar
+        for name in pending:  # placeholder until that source answers
+            opts.append((name, strings("lyrics_searching"), False, lambda: None, "", None, None, True, spinner, 24))
         opts += [None, (strings("lyrics_search_edit"), strings("lyrics_search_edit_sub"), False,
                         self._lyr_search_dialog, "")]
-        _ActionSheet(self.p, self.act).show_sheet(strings("lyrics_source"), custom or self._title_of_key(), opts)
+        return opts
+
+    def _lyr_source_sheet(self, key, cands, state=None):
+        from ..sheets import _ActionSheet
+        if key != self.lyr_key:
+            return
+        def live(refill, dlg):
+            def update():
+                if dlg.isShowing() and key == self.lyr_key:
+                    refill(self._lyr_source_rows(key, state["cands"], state["pending"]))
+            state["refill"] = update
+            update()  # anything that arrived while the sheet was being built
+        _ActionSheet(self.p, self.act).show_sheet(
+            strings("lyrics_source"), self._lyr_custom_label(key) or self._title_of_key(),
+            self._lyr_source_rows(key, cands, state["pending"] if state else []),
+            live=live if state is not None else None)
 
     def _lyr_reset_source(self):
         key = self.lyr_key
-        self._lyr_pref_put(key, src=None, off=0)
+        self._lyr_pref_put(key, src=None, off=None)
         self.lyr_cache.pop(key, None)
         self.lyr_off = 0
         self.lyr_key = None
@@ -2246,6 +2839,17 @@ class _QueueEditorLyricsScroll:
             self.lyr_off = 0
             self._lyr_pref_put(key, off=0)
             show()
+        def everywhere():
+            off = int(self.lyr_off)
+            self.p.set_setting("lyrics_off_all", off)
+            d = self._lyr_pref_all()
+            for k in list(d):  # single-track offsets would win over the new one
+                d[k].pop("off", None)
+                if not d[k]:
+                    d.pop(k)
+            self.p.set_setting("lyrics_prefs_v1", json.dumps(d))
+            self.p._bulletin(strings("lyrics_sync_all_done"))
+            dlg.dismiss()
         def mk(label, fn, accent=False):
             tv = self._text(label, 16, self.c_accent if accent else self.c_text, bold=True, gravity=17, single=True)
             b = GD()
@@ -2269,6 +2873,7 @@ class _QueueEditorLyricsScroll:
             root.addView(sp, self.LP(-1, dp(8)))
         row([mk("-1 s", lambda: bump(-1000)), mk("-0.1 s", lambda: bump(-100)),
              mk("+0.1 s", lambda: bump(100)), mk("+1 s", lambda: bump(1000))])
+        row([mk(strings("lyrics_sync_all"), everywhere)])
         row([mk(strings("lyrics_reset"), reset), mk(strings("lyrics_done"), lambda: dlg.dismiss(), True)])
         show()
         dlg.setContentView(root)

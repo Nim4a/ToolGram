@@ -7,6 +7,7 @@ import time
 from .compat import find_class
 from .telegram_io import _ChatIndex, _TLCodec
 from .safe import tolerated
+from . import fsio
 from . import availability as _avail
 
 
@@ -52,8 +53,7 @@ class _TrackStore:
         return None
     @staticmethod
     def _remove(path):
-        with tolerated():
-            os.remove(path)
+        fsio.remove(path)
     def keys(self):
         try:
             return [k for k in (self._parse(n) for n in os.listdir(self._dir())) if k]
@@ -119,7 +119,7 @@ class _TrackStore:
         rows, pos = [], 0
         with self._wlock:
             try:
-                with open(tmp, "wb") as fh:
+                with fsio.atomic(path) as fh:
                     for m in objs:
                         blob = _TLCodec.dump(m)
                         row = self._row(m) if blob else None
@@ -138,10 +138,6 @@ class _TrackStore:
                     fh.write(head)
                     fh.write(struct.pack("<I", len(head)))
                     fh.write(self.MAGIC)
-                    fh.flush()
-                    with tolerated():
-                        os.fsync(fh.fileno())
-                os.replace(tmp, path)
             except Exception:
                 self._remove(tmp)
                 if not rows and objs:
@@ -168,7 +164,7 @@ class _TrackStore:
         with self._wlock:
             try:
                 end = max((int(r["o"]) + int(r["l"]) for r in idx.rows), default=0)
-                with open(path, "rb") as src, open(tmp, "wb") as fh:
+                with open(path, "rb") as src, fsio.atomic(path) as fh:
                     left = end
                     while left > 0:
                         chunk = src.read(min(1 << 20, left))
@@ -199,10 +195,6 @@ class _TrackStore:
                     fh.write(head)
                     fh.write(struct.pack("<I", len(head)))
                     fh.write(self.MAGIC)
-                    fh.flush()
-                    with tolerated():
-                        os.fsync(fh.fileno())
-                os.replace(tmp, path)
             except Exception:
                 self._remove(tmp)
                 return None
@@ -303,7 +295,7 @@ class _SongStore(_TrackStore):
 
 
 class _MessageIndex(collections.OrderedDict):
-    CAP = 4000
+    CAP = 1500
     def __init__(self, store, extra=None):
         super().__init__()
         self._store = store

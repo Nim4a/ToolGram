@@ -78,7 +78,7 @@ class _PluginSyncSettings:
         threading.Thread(target=work, daemon=True, name="smq-scope-finish").start()
 
     def _fetch_scope_tracks(self, frag, dialog_id, topic_id, loaded_tracks, on_ready, act=None, on_fail=None,
-    since_id=0, on_batch=None, silent=False):
+    since_id=0, on_batch=None, silent=False, acc=None):
         pkey = ("fetch", int(dialog_id or 0), int(topic_id or 0))
         def _failed():
             self._prog_end(pkey)
@@ -92,7 +92,7 @@ class _PluginSyncSettings:
             _failed()
             return
         scope = strings("topic") if topic_id else strings("chat").lower()
-        acc = self._chat_account(frag, loaded_tracks)
+        acc = int(acc) if acc is not None else self._chat_account(frag, loaded_tracks)
         sheet = _ProgressSheet(self, act)
         partial = {"continue": False}
         streamed_tracks = []
@@ -149,8 +149,9 @@ class _PluginSyncSettings:
                 else:
                     self._finish_scope_tracks_async(used, topic_id, on_ready)
                 return
-            if not used:
-                self._bulletin(strings("no_music_found_in_this_n", scope), error=True)
+            if not used:  # no bulletin: the page itself shows it is empty
+                with tolerated():
+                    self.__dict__.setdefault("_lib_empty", set()).add((int(dialog_id), int(topic_id or 0)))
                 _failed()
                 return
             if already_streamed:
@@ -251,6 +252,33 @@ class _PluginSyncSettings:
         except Exception:
             return 0
 
+    _FIELDS = {}
+
+    @staticmethod
+    def _field_for(obj, name):
+        """The java Field called name on obj's class (or a superclass), looked up once per class. Failed
+        lookups throw, and a tap used to pay for dozens of them while the first note was waiting."""
+        try:
+            cls = obj.getClass()
+            k = (str(cls.getName()), name)
+        except Exception:
+            return 0  # not a java object: use the generic accessor
+        cache = _PluginSyncSettings._FIELDS
+        f = cache.get(k)
+        if f is None:
+            f = False
+            c = cls
+            while c is not None:
+                try:
+                    h = c.getDeclaredField(name)
+                    h.setAccessible(True)
+                    f = h
+                    break
+                except Exception:
+                    c = c.getSuperclass()
+            cache[k] = f
+        return f or None
+
     @staticmethod
     def _read(obj, *names):
         if obj is None:
@@ -264,7 +292,13 @@ class _PluginSyncSettings:
                     if val is not None:
                         return val
             with tolerated():
-                val = get_private_field(obj, name)
+                f = _PluginSyncSettings._field_for(obj, name)
+                if f == 0:
+                    val = get_private_field(obj, name)
+                elif f is None:
+                    val = None
+                else:
+                    val = f.get(obj)
                 if val is not None:
                     return val
         return None
@@ -367,7 +401,50 @@ class _PluginSyncSettings:
             if not music:
                 self._open_queue_editor()
                 return
-            run_on_ui_thread(lambda: self._show_message_actions(msg))
+            def go():
+                grp = None
+                cm = getattr(self, "_chat_multi", None)
+                if cm is not None and not context.get("single"):
+                    grp = cm.group_for(msg)
+                if grp:
+                    self._show_group_actions(msg, grp)
+                else:
+                    self._show_message_actions(msg)
+            run_on_ui_thread(go)
+
+    def _show_group_actions(self, msg, msgs):
+        try:
+            frag = get_last_fragment()
+            act = frag.getParentActivity() if frag is not None else None
+            if act is None:
+                self._bulletin(strings("cant_open_music_actions_here"), error=True)
+                return
+            self._multi_sheet(act, msgs, strings("n_tracks", len(msgs)),
+                              single=lambda: self._show_message_actions(msg))
+        except Exception:
+            self._bulletin(strings("couldnt_open_music_actions"), error=True)
+
+    def _multi_sheet(self, act, msgs, subtitle, clear=None, single=None):
+        msgs = [m for m in msgs if m is not None]
+
+        def w(f):
+            def run():
+                if clear is not None:
+                    with tolerated():
+                        clear()
+                f()
+            return run
+        name = strings("n_tracks", len(msgs))
+        hero = [(strings("play"), w(lambda: self._lib_play_msgs(msgs, "play", name=name)), False),
+                (strings("play_next"), w(lambda: self._lib_play_msgs(msgs, "next", name=name)), False),
+                (strings("add_to"), w(lambda: self._lib_add_to_sheet(
+                    act, lambda cb: cb(msgs), strings("tracks"), name)), False, ("msg_add",))]
+        extras = [(strings("this_track"), "", False, single)] if single else []
+        self._selection_sheet(
+            act, name, subtitle, hero, None,
+            w(lambda: self._pick_forward(msgs)), w(lambda: self._save_to_music(msgs)),
+            extras=extras, download=w(lambda: self._download_tracks(msgs)), count=len(msgs),
+            items=lambda: msgs, cancel=lambda: self._cancel_downloads(msgs))
 
     def _is_message_in_queue(self, msg) -> bool:
         if msg is None:
@@ -397,8 +474,10 @@ class _PluginSyncSettings:
         opts += [
        (strings("forward"), strings("forward_this_track_to_a_chat"), False, lambda: close(lambda: self._pick_forward(msg))),
        self._dl_option(msg, strings("download_this_track"), strings("stop_downloading_this_track")),
+       () if self._is_storage_msg(msg) else
        (strings("save_to_music"), strings("download_and_save_this_track"), False, lambda: self._save_to_music(msg)),
-       (strings("show_in_chat"), strings("open_the_original_message"), False, lambda: close(lambda: self._show_in_chat(msg))),
+       (strings("show_in_chat"),
+        strings("from_storage_sub") if self._is_storage_msg(msg) else strings("open_the_original_message"), False, lambda: close(lambda: self._show_in_chat(msg))),
        ]
         opts = [o for o in opts if o != ()]
         if subtitle is None:
@@ -415,14 +494,20 @@ class _PluginSyncSettings:
        artist_message=msg if artist else None, like_message=msg, lead=lead)
 
     def _collection_sheet(self, act, title, meta, play_next, add_to, select=None, exclude=None,
-    extras=(), danger=(), header_action=None, artist_search=None, lead=None, playlist=None):
+    extras=(), danger=(), header_action=None, artist_search=None, lead=None, playlist=None, play=None, select_disabled=False):
         hero = [(strings("play_next"), play_next, False, ("ic_action_next", "msg_arrowright")),
        (strings("add_to"), add_to, False, ("msg_add",))]
-        if select is not None:
+        if play is not None:
+            hero.insert(0, (strings("play"), play, False))
+        if select is not None and not select_disabled:  # only where the list is on screen
             hero.append((strings("select_all"), select, False))
+        opts = []
         if exclude is not None:
-            hero.append((strings("exclude_from_queue"), exclude, True, ("filled_clear", "msg_close")))
-        opts = list(extras)
+            if play is not None:
+                opts.append((strings("exclude_from_queue"), "", True, exclude))
+            else:
+                hero.append((strings("exclude_from_queue"), exclude, True, ("filled_clear", "msg_close")))
+        opts += list(extras)
         if artist_search:
             opts.append((strings("search_for_artist"), strings("search_telegram_music_for_this_artist"), False,
           lambda name=artist_search: self._open_artist_music_search(name)))
@@ -453,7 +538,13 @@ class _PluginSyncSettings:
                 opts.append((strings("cancel_downloading"), strings("stop_downloading_the_selected_tracks"), False, cancel))
             elif state != "done":
                 opts.append((strings("download"), hint if over else strings("download_the_selected_tracks"), False, download, "", None, None, over))
-        opts.append((strings("save_to_music"), hint if over else strings("downloads_tracks_before_saving"), False, save, "", None, None, over))
+        only_local = False
+        if items is not None:
+            with tolerated():
+                its = [m for m in items() if m is not None]
+                only_local = bool(its) and all(self._is_storage_msg(m) for m in its)
+        if not only_local:
+            opts.append((strings("save_to_music"), hint if over else strings("downloads_tracks_before_saving"), False, save, "", None, None, over))
         _ActionSheet(self, act).show_sheet(title, subtitle, opts, list(hero)[:4])
 
     def _exclude_from_queue(self, msgs, name):
@@ -475,7 +566,7 @@ class _PluginSyncSettings:
        act, lambda cb: cb([msg]), default_name=_QueueEditor._title_of(msg),
        subtitle=subtitle, end_of_queue=end_of_queue), False, ("msg_add",))
 
-    def _show_queue_track_menu(self, msg, editor=None):
+    def _show_queue_track_menu(self, msg, editor=None, selectable=False):
         try:
             frag = get_last_fragment()
             act = editor.act if editor is not None else (frag.getParentActivity() if frag is not None else None)
@@ -497,50 +588,16 @@ class _PluginSyncSettings:
                     self._bulletin(strings("cant_remove_the_track_that_is"), error=True)
                 elif not self._queue_remove(msg):
                     self._bulletin(strings("couldnt_remove_that_track"), error=True)
-            def play_track():
-                if editor is not None:
-                    editor._play(msg)
-                    return
-                controller = self._get_mc()
-                if controller is None:
-                    self._bulletin(strings("player_not_available"), error=True)
-                    return
-                try:
-                    self._allow_remote = True
-                    try:
-                        controller.playMessage(msg)
-                    finally:
-                        self._allow_remote = False
-                except Exception:
-                    self._bulletin(strings("could_not_play_that_track"), error=True)
-            def select_track():
-                if editor is not None:
-                    editor._enter_sel(msg)
-                else:
-                    self._open_queue_editor_select(msg)
-            select = (strings("select"), select_track, False)
-            hero, extras = [self._hero_add_to(act, msg, False, strings("add_this_track_to_a_playlist")), select], []
+            hero, extras = [self._hero_add_to(act, msg, False, strings("add_this_track_to_a_playlist"))], []
             if not playing:
-                hero = [(strings("play_next"), play_next, False), hero[0], select,
-             (strings("remove"), remove_from_queue, True)]
-                if editor is not None:
-                    extras.append((strings("play"), "", False, play_track))
+                hero = [(strings("play_next"), play_next, False), hero[0],
+                        (strings("remove"), remove_from_queue, True)]
+            # Select only from a queue row: elsewhere there is no list on screen to select in
+            if selectable and editor is not None and editor.tab == "queue" and not editor.sel_mode:
+                hero.insert(len(hero) if playing else 2, (strings("select"), lambda: editor._enter_sel(msg), False))
             self._track_sheet(act, msg, hero, extras, editor=editor)
         except Exception:
             self._bulletin(strings("couldnt_open_music_actions"), error=True)
-
-    def _open_queue_editor_select(self, msg):
-        self._open_queue_editor()
-        def _select_when_ready():
-            ed = getattr(self, "_editor", None)
-            if ed is None:
-                return
-            with tolerated():
-                if not ed.dialog.isShowing():
-                    return
-                if any(ed._key(item) == self._msg_key(msg) for item in ed.items):
-                    ed._enter_sel(msg)
-        self._post(_select_when_ready, 350)
 
     def _show_message_actions(self, msg):
         try:
@@ -573,6 +630,79 @@ class _PluginSyncSettings:
                 self._editor = None
             if getattr(self, "_kept_editor", None) is ed:
                 self._kept_editor = None
+
+    def _bar_prepare_editor(self):
+        """The fullscreen page borrows the queue editor's lyrics view. For the player bar inside chats and screens
+        a hidden editor dialog is built (never the tab, never visible); it closes again with the page."""
+        def live(ed):
+            try:
+                return bool(ed.dialog.isShowing()) and bool(ed.dialog.getWindow().getDecorView().isAttachedToWindow())
+            except Exception:
+                return False
+        ed = getattr(self, "_editor", None)
+        if ed is not None and (getattr(ed, "tabmode", False) or live(ed)):
+            return ed  # already there (the editor sheet or the tab): the page opens over it as usual
+        act = None
+        with tolerated():
+            frag = get_last_fragment()
+            act = frag.getParentActivity() if frag is not None else None
+        if act is None:
+            return None
+        if ed is not None:
+            self._drop_editor(ed)
+        kept = getattr(self, "_kept_editor", None)
+        self._kept_editor = None
+        if kept is not None:
+            with tolerated():
+                if bool(self.get_setting("keep_sheet_alive", True)) and bool(kept.act.equals(act)) and kept._theme_same():
+                    kept.reopen()
+                    ed = kept
+            if ed is not kept:
+                self._drop_editor(kept)
+        if ed is None or ed is not kept:
+            _QueueEditor(self, act).show()
+            ed = getattr(self, "_editor", None)
+        if ed is None:
+            return None
+        ed._bar_silent = True
+        with tolerated():
+            from .. import debuglayer
+            debuglayer.note("bar drag: hidden editor ready (kept=%s)" % (kept is not None))
+        with tolerated():  # before the first frame: the chat stays visible, nothing flashes
+            w = ed.dialog.getWindow()
+            w.setWindowAnimations(0)
+            w.setDimAmount(0.0)
+            w.getDecorView().setAlpha(0.0)
+        return ed
+
+    def _sheet_over_tab(self, under):
+        """Queue sheet over a Fullscreen page that belongs to the tab; the tab's editor takes over again on close."""
+        ed = None
+        try:
+            act = None
+            with tolerated():
+                act = get_last_fragment().getParentActivity()
+            act = act or under.act
+            kept = getattr(self, "_kept_editor", None)
+            self._kept_editor = None
+            if kept is not None:
+                with tolerated():
+                    if (bool(self.get_setting("keep_sheet_alive", True))
+                            and bool(kept.act.equals(act)) and kept._theme_same()):
+                        kept.reopen()
+                        ed = kept
+                if ed is None:
+                    self._drop_editor(kept)
+            if ed is None:
+                _QueueEditor(self, act).show()
+                ed = getattr(self, "_editor", None)
+            if ed is not None and ed is not under:
+                ed._under = under
+                ed._set_tab("queue")
+        except Exception as e:
+            self._bulletin(strings("queue_editor_failed_n", e), error=True)
+        if getattr(self, "_editor", None) is None:
+            self._editor = under
 
     def _open_queue_editor(self):
         def _go():
@@ -640,6 +770,11 @@ class _PluginSyncSettings:
                 if user_id == me:
                     self._bulletin(strings("your_own_profile_doesnt_need_to"), error=True)
                     return
+            if self._lib_is_bot(user_id, acc, user):
+                bname = (self._dialog_title(user_id, acc) or "").strip() or strings("profile")
+                self._lib_add_chat(user_id, 0, bname, acc)
+                self._bulletin(strings("added_n_to_library_chats", bname))
+                return
             access_hash = self._to_int(self._read(user, "access_hash", "accessHash"))
             name = self._dialog_title(user_id, acc)
             if not name and user is not None:
@@ -647,6 +782,12 @@ class _PluginSyncSettings:
                     name = str(find_class("org.telegram.messenger.UserObject").getUserName(user)).strip()
             name = (name or str(self._read(user, "first_name") or strings("profile"))).strip()
             friend = {"d": int(user_id), "h": int(access_hash), "a": int(acc), "n": name}
+            uname = self._user_username(acc, user_id)
+            if not uname and user is not None:
+                with tolerated():
+                    uname = str(self._read(user, "username") or "").strip().lstrip("@")
+            if uname:
+                friend["u"] = uname
             data = self._lib_data()
             existing = next((f for f in data["friends"]
           if int(f.get("d", f.get("id", 0)) or 0) == user_id), None)
@@ -655,6 +796,7 @@ class _PluginSyncSettings:
                 message = strings("saved_n_to_library_friends", name)
             else:
                 existing.update(friend)
+                existing.pop("tmp", None)
                 message = strings("updated_n_in_library_friends", name)
             self._lib_save()
             self._friend_track_cache.pop((acc, user_id), None)
@@ -676,6 +818,7 @@ class _PluginSyncSettings:
             args = jclass("android.os.Bundle")()
             args.putLong("user_id", int(user_id))
             profile = find_class("org.telegram.ui.ProfileActivity")(args)
+            self._leave_fullscreen()
             frag.presentFragment(profile)
         except Exception:
             self._bulletin(strings("couldnt_open_this_profile"), error=True)
@@ -706,8 +849,14 @@ class _PluginSyncSettings:
                     return
                 scope = strings("topic") if topic_id else strings("chat").lower()
                 private = int(dialog_id or 0) > 0 and not topic_id
+                saved = False
+                if private:
+                    with tolerated():
+                        saved = self._lib_saved_account(int(dialog_id), self._chat_account(frag, tracks)) is not None
                 friend_opt = [(strings("add_as_friend"), strings("save_this_users_profile_music_to"), False,
-             lambda: self._chat_add_friend(frag, dialog_id, tracks))] if private else []
+             lambda: self._chat_add_friend(frag, dialog_id, tracks))] if private and not saved else []
+                saved_opt = [(strings("add_chat_to_library"), strings("saved_messages"), False,
+             lambda: self._chat_add_chat(context, whole=True))] if saved else []
                 chat_lead = None
                 with tolerated():
                     sheet_ed = _ActionSheet(self, act)
@@ -731,12 +880,16 @@ class _PluginSyncSettings:
              act, sheet_title, sheet_sub,
              lambda: self._do_chat_action("next", context),
              lambda: self._chat_add_to_sheet(context),
+             play=lambda: self._fetch_scope_tracks(
+             frag, dialog_id, topic_id, tracks,
+             lambda found: self._lib_play_msgs(found, "play", name=None if sheet_title == "Music +" else sheet_title), act),
              exclude=lambda: self._do_chat_action("exclude", context),
              extras=[
-             (strings("add_chat_to_library"), strings("the_whole_group_all_topics") if topic_id else "", False,
-             lambda: self._chat_add_chat(context, whole=True)),
+             *([] if private else [(strings("add_chat_to_library"), strings("the_whole_group_all_topics") if topic_id else "", False,
+             lambda: self._chat_add_chat(context, whole=True))]),
              *([(strings("add_topic_to_library"), strings("only_this_topic"), False,
              lambda: self._chat_add_chat(context))] if topic_id else []),
+             *saved_opt,
              *friend_opt,
              self._share_playlist_opt(
              (self._topic_label(dialog_id, topic_id, self._chat_account(frag, tracks)) if topic_id else "")
@@ -826,6 +979,6 @@ class _PluginSyncSettings:
         except Exception:
             return True
 
-    _XFER_EXTS = (".mpdb", ".mppl", ".mpss")
+    _XFER_EXTS = (".mpdb", ".mppl", ".mpss", ".mpst")
     _XFER_SKIP = ("downloaded", "profile", "last_queue")
     _XFER_MAX_BYTES = 33554432

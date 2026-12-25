@@ -34,4 +34,15 @@ public final class PluginsController {
     public static PluginsController getInstance() {
         return INSTANCE;
     }
+
+    public boolean openPluginSettings(String pluginId) {
+        if ("aj_music_plus".equals(pluginId)) {
+            org.telegram.ui.ActionBar.BaseFragment last = org.telegram.ui.LaunchActivity.getSafeLastFragment();
+            if (last != null) {
+                last.presentFragment(new com.exteragram.messenger.plugins.ui.PluginSettingsActivity());
+                return true;
+            }
+        }
+        return false;
+    }
 }

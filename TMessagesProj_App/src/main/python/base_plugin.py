@@ -40,14 +40,21 @@ _SETTINGS_LOCK = threading.Lock()
 _MENU_LOCK = threading.Lock()
 _MENUS: Dict[str, MenuItemData] = {}
 _MENU_ORDER: List[str] = []
+_CACHED_SETTINGS_PATH: Optional[str] = None
 
 
 def _settings_path():
+    global _CACHED_SETTINGS_PATH
+    if _CACHED_SETTINGS_PATH is not None:
+        return _CACHED_SETTINGS_PATH
     try:
         ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
-        base = str(ctx.getFilesDir().getAbsolutePath())
+        if ctx is not None:
+            _CACHED_SETTINGS_PATH = os.path.join(str(ctx.getFilesDir().getAbsolutePath()), "toolgram_musicplus_settings.json")
+            return _CACHED_SETTINGS_PATH
     except Exception:
-        base = os.environ.get("HOME", ".")
+        pass
+    base = os.environ.get("HOME", ".")
     return os.path.join(base, "toolgram_musicplus_settings.json")
 
 
@@ -109,7 +116,7 @@ def get_menu_items(menu_type: str) -> List[MenuItemData]:
 class BasePlugin:
     id: str = "aj_music_plus"
     name: str = "Music +"
-    version: str = "1.5"
+    version: str = "2.0.1"
 
     def log(self, message: Any) -> None:
         log(message)
@@ -119,6 +126,11 @@ class BasePlugin:
 
     def set_setting(self, key: str, value: Any, reload_settings: bool = False) -> None:
         _STORE.set(str(key), value)
+        if str(key) == "chat_music_card":
+            try:
+                jclass("org.toolgram.musicplus.PyHookBridge").setChatCardEnabled(bool(value))
+            except Exception:
+                pass
         if reload_settings:
             try:
                 jclass("org.toolgram.musicplus.MusicPlusHost").notifySettingsReload()

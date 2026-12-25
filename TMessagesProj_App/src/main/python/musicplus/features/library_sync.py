@@ -22,6 +22,8 @@ from ..sheets import _ActionSheet
 from ..safe import tolerated
 
 
+_VOLATILE_SCOPES = ("recent", "stats")
+
 class _PluginLibrarySync:
     def _topic_title(self, dialog_id, topic_id, acc=0) -> str:
         with tolerated():
@@ -222,6 +224,7 @@ class _PluginLibrarySync:
             d.setdefault("friends", [])
             d.setdefault("last", None)
             d["playlists"] = [pl for pl in d["playlists"] if not (isinstance(pl, dict) and pl.get("id") == "last_queue")]
+            d["chats"] = [c for c in d["chats"] if not (isinstance(c, dict) and c.get("tmp"))]
             try:
                 default_account = int(find_class("org.telegram.messenger.UserConfig").selectedAccount)
             except Exception:
@@ -235,7 +238,551 @@ class _PluginLibrarySync:
                     if "d" not in friend and "id" in friend:
                         friend["d"] = friend.get("id", 0)
             self._lib_cache = d
+            self._seed_t = time.monotonic()
+            with tolerated():
+                self._lib_seed_saved(d)
+            self._lib_migrate_private(d)
+        else:
+            now = time.monotonic()
+            if now - self.__dict__.get("_seed_t", 0.0) > 10.0:
+                self._seed_t = now
+                with tolerated():
+                    self._lib_seed_saved(self._lib_cache)
         return self._lib_cache
+
+    def _lib_seed_saved(self, d):
+        """Saved Messages is always in the library, one entry per logged-in account."""
+        UC = find_class("org.telegram.messenger.UserConfig")
+        live = []
+        for a in range(int(UC.MAX_ACCOUNT_COUNT)):
+            with tolerated():
+                cfg = UC.getInstance(a)
+                if bool(cfg.isClientActivated()):
+                    me = int(cfg.getClientUserId())
+                    if me > 0:
+                        live.append((a, me, cfg))
+        ns = d.get("no_saved")
+        if not isinstance(ns, list):
+            ns = d["no_saved"] = []
+        for i, (a, me, cfg) in enumerate(live):
+            name = strings("saved_messages")
+            if len(live) > 1:
+                with tolerated():
+                    fn = str(getattr(cfg.getCurrentUser(), "first_name", "") or "").strip()
+                    if fn:
+                        name += " \u00b7 " + fn
+            c = next((c for c in d["chats"] if isinstance(c, dict) and c.get("d") == me and not int(c.get("t") or 0)), None)
+            if me in ns:
+                if c is None:
+                    continue
+                ns[:] = [x for x in ns if x != me]
+            if c is None:
+                d["chats"].insert(min(i, len(d["chats"])), {"d": me, "t": 0, "n": name, "a": a, "s": 1})
+            else:
+                c["s"], c["n"], c["a"] = 1, name, a
+        mine = {me for _a, me, _c in live}
+        if mine:
+            d["friends"] = [f for f in d["friends"]
+                            if not (isinstance(f, dict) and int(f.get("d", f.get("id", 0)) or 0) in mine)]
+
+    def _lib_saved_account(self, did, prefer=None):
+        """The logged-in account whose own user id is `did` (its Saved Messages), else None."""
+        UC = find_class("org.telegram.messenger.UserConfig")
+        order = ([int(prefer)] if prefer is not None else []) + list(range(int(UC.MAX_ACCOUNT_COUNT)))
+        for a in order:
+            with tolerated():
+                cfg = UC.getInstance(a)
+                if bool(cfg.isClientActivated()) and int(cfg.getClientUserId()) == int(did):
+                    return a
+        return None
+
+    def _lib_restore_saved(self, me):
+        """Add Saved Messages back after it was removed. True when it wasn't there."""
+        d = self._lib_data()
+        had = any(isinstance(c, dict) and c.get("s") and int(c.get("d", 0)) == int(me)
+                  and not int(c.get("t") or 0) for c in d["chats"])
+        ns = d.get("no_saved")
+        if isinstance(ns, list):
+            ns[:] = [x for x in ns if x != int(me)]
+        self._lib_seed_saved(d)
+        self._lib_save()
+        self._request_library_refresh()
+        return not had
+
+    def _lib_is_bot(self, uid, acc=0, user=None):
+        with tolerated():
+            if user is None:
+                user = find_class("org.telegram.messenger.MessagesController").getInstance(int(acc or 0)).getUser(
+                    jclass("java.lang.Long").valueOf(int(uid)))
+            return user is not None and bool(getattr(user, "bot", False))
+        return False
+
+    def _lib_migrate_private(self, d):
+        changed = False
+        friends = [f for f in d["friends"] if not (isinstance(f, dict) and f.get("tmp"))]
+        if len(friends) != len(d["friends"]):
+            d["friends"] = friends
+        # bots are chats, never friends: move any that slipped in
+        bots = []
+        for f in d["friends"]:
+            with tolerated():
+                if isinstance(f, dict) and self._lib_is_bot(int(f.get("d", f.get("id", 0)) or 0), int(f.get("a", 0) or 0)):
+                    bots.append(f)
+        if bots:
+            d["friends"] = [f for f in d["friends"] if not any(f is b for b in bots)]
+            for f in bots:
+                uid = int(f.get("d", f.get("id", 0)) or 0)
+                if not any(int(c.get("d", 0) or 0) == uid and not int(c.get("t") or 0) for c in d["chats"]):
+                    ent = {"d": uid, "t": 0, "n": (str(f.get("n") or "").strip() or strings("profile"))[:60],
+                           "a": int(f.get("a", 0) or 0)}
+                    if f.get("u"):
+                        ent["u"] = f["u"]
+                    d["chats"].append(ent)
+            changed = True
+        have = set()
+        for f in d["friends"]:
+            with tolerated():
+                have.add(int(f.get("d", f.get("id", 0)) or 0))
+        keep = []
+        for c in d["chats"]:
+            try:
+                uid = int(c.get("d", 0) or 0)
+                topic = int(c.get("t", 0) or 0)
+            except Exception:
+                keep.append(c)
+                continue
+            if uid <= 0 or topic != 0 or c.get("s") or self._lib_is_bot(uid, int(c.get("a", 0) or 0)):
+                keep.append(c)
+                continue
+            if uid not in have:
+                acc = int(c.get("a", 0) or 0)
+                h = 0
+                with tolerated():
+                    user = find_class("org.telegram.messenger.MessagesController").getInstance(acc).getUser(
+                        jclass("java.lang.Long").valueOf(uid))
+                    h = int(getattr(user, "access_hash", 0) or 0)
+                ent = {"d": uid, "h": h, "a": acc,
+                       "n": (str(c.get("n") or "").strip() or strings("profile"))[:60]}
+                un = self._user_username(acc, uid)
+                if un:
+                    ent["u"] = un
+                d["friends"].append(ent)
+                have.add(uid)
+            changed = True
+        if changed:
+            d["chats"] = keep
+            with tolerated():
+                self.set_setting("library_v1", json.dumps(d, separators=(",", ":")))
+
+    def _acc_live(self, acc):
+        seen = self.__dict__.setdefault("_acc_seen", {})
+        hit = seen.get(acc)
+        if hit is not None and time.monotonic() - hit[0] < 3.0:
+            return hit[1]
+        try:
+            live = bool(find_class("org.telegram.messenger.UserConfig").getInstance(int(acc)).isClientActivated())
+        except Exception:
+            live = False
+        seen[acc] = (time.monotonic(), live)
+        return live
+
+    def _chat_username(self, acc, did):
+        try:
+            did = int(did)
+            if did >= 0:
+                return ""
+            chat = find_class("org.telegram.messenger.MessagesController").getInstance(int(acc)).getChat(-did)
+            if chat is None:
+                return ""
+            u = ""
+            with tolerated():
+                u = str(find_class("org.telegram.messenger.ChatObject").getPublicUsername(chat) or "")
+            if not u.strip():
+                u = str(getattr(chat, "username", "") or "")
+            if not u.strip():
+                with tolerated():
+                    for x in list(getattr(chat, "usernames", None) or ()):
+                        if bool(getattr(x, "active", True)) and str(getattr(x, "username", "") or "").strip():
+                            u = str(x.username)
+                            break
+            return u.strip().lstrip("@")
+        except Exception:
+            return ""
+
+    def _lib_friend_by_id(self, uid):
+        uid = int(uid)
+        return next((f for f in self._lib_data().get("friends", [])
+                     if isinstance(f, dict) and int(f.get("d", f.get("id", 0)) or 0) == uid), None)
+
+    def _user_username(self, acc, uid):
+        try:
+            u = find_class("org.telegram.messenger.MessagesController").getInstance(int(acc)).getUser(
+                jclass("java.lang.Long").valueOf(int(uid)))
+            if u is None:
+                return ""
+            s = ""
+            with tolerated():
+                s = str(find_class("org.telegram.messenger.UserObject").getPublicUsername(u) or "")
+            if not s.strip():
+                s = str(getattr(u, "username", "") or "")
+            if not s.strip():
+                with tolerated():
+                    for x in list(getattr(u, "usernames", None) or ()):
+                        if bool(getattr(x, "active", True)) and str(getattr(x, "username", "") or "").strip():
+                            s = str(x.username)
+                            break
+            return s.strip().lstrip("@")
+        except Exception:
+            return ""
+
+    def _friend_ensure(self, f):
+        """Worker thread. Returns (account, access_hash) that work now; re-resolves by saved @username."""
+        uid = int(f.get("d", f.get("id", 0)) or 0)
+        acc, h = int(f.get("a", 0) or 0), int(f.get("h", 0) or 0)
+        live = self._acc_live(acc)
+        changed = False
+        if live and not f.get("u"):
+            u = self._user_username(acc, uid)
+            if u:
+                f["u"], changed = u, True
+        if live and not h:
+            with tolerated():
+                us = find_class("org.telegram.messenger.MessagesController").getInstance(acc).getUser(
+                    jclass("java.lang.Long").valueOf(uid))
+                h = int(getattr(us, "access_hash", 0) or 0)
+                if h:
+                    f["h"], changed = h, True
+        u = str(f.get("u") or "").strip()
+        if live and not h and u:
+            from ..sheets import _jc
+            UC = find_class("org.telegram.messenger.UserConfig")
+            sel = int(UC.selectedAccount)
+            for a in [sel] + [i for i in range(int(UC.MAX_ACCOUNT_COUNT)) if i != sel]:
+                if not self._acc_live(a):
+                    continue
+                with tolerated():
+                    req = _jc("org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername")()
+                    req.username = u
+                    res, err = self._pm_rpc(a, req, lambda: False, timeout=15.0, retries=1)
+                    if err is not None or res is None:
+                        continue
+                    ctl = _jc("org.telegram.messenger.MessagesController").getInstance(a)
+                    ctl.putUsers(res.users, False)
+                    ctl.putChats(res.chats, False)
+                    for i in range(int(res.users.size())):
+                        us = res.users.get(i)
+                        if int(us.id) == uid and int(getattr(us, "access_hash", 0) or 0):
+                            self._friend_track_cache.pop((acc, uid), None)
+                            acc, h = int(a), int(us.access_hash)
+                            f["a"], f["h"], changed = acc, h, True
+                            break
+                if int(f.get("a", -1)) == acc and h and self._acc_live(acc):
+                    break
+        if changed:
+            with tolerated():
+                run_on_ui_thread(self._lib_save)
+        if not self._acc_live(acc):
+            # Never hang on a dead account: the UI asks the user what to do (see _friend_gate).
+            raise RuntimeError("FRIEND_LOGGED_OUT")
+        return acc, h
+
+    # ---- friend whose account is logged out ----------------------------
+
+    def _acc_label(self, a):
+        with tolerated():
+            u = find_class("org.telegram.messenger.UserConfig").getInstance(int(a)).getCurrentUser()
+            n = str(getattr(u, "first_name", "") or "").strip()
+            if n:
+                return n
+        return "#%d" % (int(a) + 1)
+
+    def _friend_find_alt(self, uid, skip, uname=""):
+        """Worker thread. A logged-in account (other than `skip`) that can open user `uid`: first one that
+        already knows them (no network), then one that resolves their saved @username. None if no one can."""
+        from ..sheets import _jc
+        UC = find_class("org.telegram.messenger.UserConfig")
+        MC = find_class("org.telegram.messenger.MessagesController")
+        sel = int(UC.selectedAccount)
+        order = [a for a in [sel] + [i for i in range(int(UC.MAX_ACCOUNT_COUNT)) if i != sel]
+                 if a != skip and self._acc_live(a)]
+
+        def knows(a):
+            with tolerated():
+                us = MC.getInstance(a).getUser(jclass("java.lang.Long").valueOf(int(uid)))
+                return us is not None and bool(int(getattr(us, "access_hash", 0) or 0))
+            return False
+        for a in order:
+            if knows(a):
+                return a
+        uname = str(uname or "").strip()
+        if uname:
+            for a in order:
+                with tolerated():
+                    req = _jc("org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername")()
+                    req.username = uname
+                    res, err = self._pm_rpc(a, req, lambda: False, timeout=15.0, retries=1)
+                    if err is not None or res is None:
+                        continue
+                    ctl = MC.getInstance(a)
+                    ctl.putUsers(res.users, False)
+                    ctl.putChats(res.chats, False)
+                    if knows(a):
+                        return a
+        return None
+
+    def _friend_gate_reset(self, uid):
+        self.__dict__.setdefault("_friend_gate_st", {}).pop(int(uid), None)
+
+    def _friend_gate_state(self, uid):
+        return self.__dict__.setdefault("_friend_gate_st", {}).get(int(uid))
+
+    def _friend_gate(self, friend):
+        """UI thread. True when the friend's saved account is logged in. Otherwise False, and (once) works
+        out which account could take over and asks the user what to do; the view shows the state meanwhile."""
+        uid = int(friend.get("d", friend.get("id", 0)) or 0)
+        acc = int(friend.get("a", 0) or 0)
+        st = self.__dict__.setdefault("_friend_gate_st", {})
+        if self._acc_live(acc):
+            st.pop(uid, None)
+            return True
+        if uid in st:
+            return False
+        st[uid] = "resolving"
+        uname = str(friend.get("u") or "")
+
+        def work():
+            alt = None
+            with tolerated():
+                alt = self._friend_find_alt(uid, acc, uname)
+
+            def ui():
+                # dismissing the dialog any other way leaves the friend parked, not loading forever
+                if alt is None:
+                    st[uid] = "unreachable"
+                    self._friend_dialog(
+                        strings("friend_acct_title"),
+                        strings("friend_acct_unreachable_msg", str(friend.get("n") or strings("profile"))),
+                        [(strings("unavail_ok"), None, "neg"),
+                         (strings("friend_acct_remove"), lambda: self._friend_remove(uid), "neu")])
+                else:
+                    st[uid] = "declined"
+                    lab = self._acc_label(alt)
+                    self._friend_dialog(
+                        strings("friend_acct_title"),
+                        strings("friend_acct_switch_msg", str(friend.get("n") or strings("profile")), lab),
+                        [(strings("friend_acct_switch", lab), lambda: self._friend_switch(friend, alt), "pos"),
+                         (strings("friend_acct_not_now"), None, "neg"),
+                         (strings("friend_acct_remove"), lambda: self._friend_remove(uid), "neu")])
+                self._request_library_refresh()
+            try:
+                run_on_ui_thread(ui)
+            except Exception:
+                ui()
+        threading.Thread(target=work, daemon=True, name="smq-friend-gate").start()
+        return False
+
+    def _friend_dialog(self, title, message, buttons):
+        """buttons: [(label, callback|None, "pos"|"neg"|"neu")]"""
+        from ..sheets import _jc
+        from ..android import _proxy
+        from ..compat import get_last_fragment
+        frag = get_last_fragment()
+        act = getattr(getattr(self, "_editor", None), "act", None) or (
+            frag.getParentActivity() if frag is not None else None)
+        if act is None:
+            return
+
+        def build(b, click):
+            b.setTitle(title)
+            b.setMessage(message)
+            for label, cb, kind in buttons:
+                fn = click(lambda d, w, cb=cb: cb() if cb is not None else None)
+                {"pos": b.setPositiveButton, "neg": b.setNegativeButton, "neu": b.setNeutralButton}[kind](label, fn)
+            return b.create()
+
+        def show():
+            for mk in (
+                lambda: build(_jc("org.telegram.ui.ActionBar.AlertDialog$Builder")(act),
+                              _proxy("org.telegram.ui.ActionBar.AlertDialog$OnButtonClickListener", "onClick")),
+                lambda: build(jclass("android.app.AlertDialog$Builder")(act),
+                              _proxy("android.content.DialogInterface$OnClickListener", "onClick"))):
+                try:
+                    mk().show()
+                    return
+                except Exception:
+                    continue
+        try:
+            run_on_ui_thread(show)
+        except Exception:
+            show()
+
+    def _friend_switch(self, friend, alt):
+        """Move the friend to logged-in account `alt`. Everything tied to the old account's chat with them
+        (shared tracks, cached profile playlist, access hash) is dropped so it reloads for `alt`."""
+        uid = int(friend.get("d", friend.get("id", 0)) or 0)
+        old = int(friend.get("a", 0) or 0)
+        alt = int(alt)
+        h = 0
+        with tolerated():
+            us = find_class("org.telegram.messenger.MessagesController").getInstance(alt).getUser(
+                jclass("java.lang.Long").valueOf(uid))
+            h = int(getattr(us, "access_hash", 0) or 0)
+        friend["a"], friend["h"] = alt, h
+        if not friend.get("u"):
+            u = self._user_username(alt, uid)
+            if u:
+                friend["u"] = u
+        for k in ("cn", "cm", "r"):
+            friend.pop(k, None)
+        for k in ((old, uid), (alt, uid)):
+            self._friend_track_cache.pop(k, None)
+        with tolerated():
+            self._chat_track_cache.forget((uid, 0))
+        with tolerated():
+            self._chat_track_cache.pop((uid, 0), None)
+        with tolerated():
+            self.__dict__.setdefault("_virt_chats", {}).pop((uid, 0), None)
+        with tolerated():
+            self.__dict__.get("_lib_failed", set()).discard((uid, 0))
+        with tolerated():
+            from .. import availability as _av
+            _av._acc.clear()
+        self._friend_gate_reset(uid)
+        self._lib_save()
+        with tolerated():
+            self._bulletin(strings("friend_switched_to", str(friend.get("n") or strings("profile")),
+                                   self._acc_label(alt)))
+        self._request_library_refresh()
+
+    def _friend_remove(self, uid):
+        uid = int(uid)
+        d = self._lib_data()
+        d["friends"] = [f for f in d["friends"]
+                        if int(f.get("d", f.get("id", 0)) or 0) != uid]
+        for k in [k for k in list(self._friend_track_cache.keys()) if k[1] == uid]:
+            self._friend_track_cache.pop(k, None)
+        self._friend_gate_reset(uid)
+        self._lib_save()
+        with tolerated():
+            self._editor._lib_go("home")
+        self._request_library_refresh()
+
+    def _lib_bind_to(self, c, a):
+        c["a"] = int(a)
+        did, tid = int(c["d"]), int(c.get("t") or 0)
+        with tolerated():
+            from .. import availability as _av
+            _av._acc.clear()
+        with tolerated():
+            self._chat_track_cache.forget((did, tid))
+        with tolerated():
+            self._chat_track_cache.pop((did, tid), None)
+        if not c.get("u"):
+            u = self._chat_username(a, did)
+            if u:
+                c["u"] = u
+        self._lib_save()
+        self._request_library_refresh()
+
+    def _lib_resolve_by_link(self, c):
+        """No logged-in account knows this chat yet: open it by its saved @username, like tapping the link."""
+        u = str(c.get("u") or "").strip()
+        if not u:
+            return
+        busy = self.__dict__.setdefault("_resolving", set())
+        key = (int(c["d"]), int(c.get("t") or 0))
+        if key in busy:
+            return
+        busy.add(key)
+
+        def work():
+            try:
+                from ..sheets import _jc
+                UC = find_class("org.telegram.messenger.UserConfig")
+                sel = int(UC.selectedAccount)
+                for a in [sel] + [i for i in range(int(UC.MAX_ACCOUNT_COUNT)) if i != sel]:
+                    if not self._acc_live(a):
+                        continue
+                    req = _jc("org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername")()
+                    req.username = u
+                    res, err = self._pm_rpc(a, req, lambda: False, timeout=15.0, retries=1)
+                    if err is not None or res is None:
+                        continue
+                    ctl = _jc("org.telegram.messenger.MessagesController").getInstance(a)
+                    ctl.putChats(res.chats, False)
+                    ctl.putUsers(res.users, False)
+                    pid = int(getattr(res.peer, "channel_id", 0) or getattr(res.peer, "chat_id", 0) or 0)
+                    if pid and -pid == key[0] and ctl.getChat(pid) is not None:
+                        run_on_ui_thread(lambda a=a: self._lib_bind_to(c, a))
+                        return
+            except Exception:
+                pass
+            finally:
+                busy.discard(key)
+        threading.Thread(target=work, daemon=True, name="smq-rebind").start()
+
+    def _lib_rebind(self, c, prefer=None):
+        """A chat saved under a logged-out account moves to a logged-in one that can open it.
+        prefer: an account known to see the chat (the one the user is adding from)."""
+        try:
+            did = int(c["d"])
+            old = int(c.get("a", 0) or 0)
+            if did >= 0 or self._acc_live(old):
+                return False
+            UC = find_class("org.telegram.messenger.UserConfig")
+            MC = find_class("org.telegram.messenger.MessagesController")
+            from .. import availability as _av
+            order = ([int(prefer)] if prefer is not None else []) + list(range(int(UC.MAX_ACCOUNT_COUNT)))
+            for a in order:
+                if a == old or not self._acc_live(a):
+                    continue
+                if not (prefer is not None and a == int(prefer)):
+                    chat = MC.getInstance(a).getChat(-did)
+                    if chat is None or _av.lost_access(chat):
+                        continue
+                self._lib_bind_to(c, a)
+                return True
+            self._lib_resolve_by_link(c)
+        except Exception:
+            pass
+        return False
+
+    def _lib_chat_entry(self, key):
+        key = (int(key[0]), int(key[1]))
+        d = self._lib_data()
+        c = next((c for c in d["chats"] if (c["d"], c["t"]) == key), None)
+        if c is not None and key[0] < 0:
+            now = time.monotonic()
+            tried = self.__dict__.setdefault("_rebind_t", {})
+            if now - tried.get(key, -99.0) > 20.0:
+                tried[key] = now
+                if not c.get("u") and self._acc_live(c.get("a", 0)):
+                    u = self._chat_username(c.get("a", 0), key[0])
+                    if u:
+                        c["u"] = u
+                        self._lib_save()
+                self._lib_rebind(c)
+        if c is not None or key[1] != 0 or key[0] <= 0:
+            return c
+        f = next((f for f in d["friends"] if int(f.get("d", f.get("id", 0)) or 0) == key[0]), None)
+        if f is None:
+            return None
+        virt = self.__dict__.setdefault("_virt_chats", {})
+        ent = virt.get(key)
+        if ent is None:
+            ent = virt[key] = {"d": key[0], "t": 0, "n": str(f.get("n") or ""),
+                               "a": int(f.get("a", 0) or 0), "virt": True}
+        return ent
+
+    def _lib_drop_tmp_friend(self, uid):
+        uid = int(uid)
+        f = next((f for f in self._lib_data()["friends"]
+                  if int(f.get("d", f.get("id", 0)) or 0) == uid), None)
+        if f is not None and f.get("tmp"):
+            self._lib_data()["friends"] = [x for x in self._lib_data()["friends"] if x is not f]
+            with tolerated():
+                self._friend_track_cache.pop((int(f.get("a", 0) or 0), uid), None)
+            self._request_library_refresh()
 
     def _lib_save(self):
         old_liked = getattr(self, "_liked_cache", None)
@@ -255,8 +802,17 @@ class _PluginLibrarySync:
             dur = 0
         d = {"i": int(m.getId()), "d": int(m.getDialogId()),
        "t": _QueueEditor._title_of(m), "a": _QueueEditor._author_of(m), "s": dur}
+        with tolerated():
+            doc = m.getDocument()
+            if doc is not None and int(doc.id) != 0:
+                d["x"] = int(doc.id)
         if self._pm_is_synth(m):
             d["pf"] = d["d"]
+        if self._is_storage_msg(m):
+            with tolerated():
+                lf = str(m.messageOwner.attachPath or "")
+                if lf:
+                    d["lf"] = lf
         return d
 
     def _lib_dicts(self, items):
@@ -411,6 +967,7 @@ class _PluginLibrarySync:
             with tolerated():
                 if not bool(mo.isMusic()):
                     return None
+            self.__dict__.setdefault("_local_msg_keys", set()).add((mid, did))
             return mo
         except Exception:
             return None
@@ -587,11 +1144,55 @@ class _PluginLibrarySync:
             with tolerated():
                 ed._refresh_liked_icons()
 
+    @staticmethod
+    def _fp_of(title, artist, dur):
+        t = str(title or "").strip().lower()
+        a = str(artist or "").strip().lower()
+        if not t or t == "audio" or int(dur or 0) <= 0:
+            return None
+        return (t, a, int(dur))
+
+    def _content_ids(self, msg):
+        """Same song in another chat/forward is a different message: identify it by its Telegram document id
+        (forwards keep it), falling back to title + artist + duration for re-uploads."""
+        doc = None
+        with tolerated():
+            d = msg.getDocument()
+            if d is not None and int(d.id) != 0:
+                doc = int(d.id)
+        fp = None
+        with tolerated():
+            fp = self._fp_of(_QueueEditor._title_of(msg), _QueueEditor._author_of(msg), int(msg.getDuration()))
+        return doc, fp
+
+    def _liked_index(self):
+        keys = self._liked_keys()
+        idx = getattr(self, "_liked_idx", None)
+        if idx is not None and idx[0] is keys:
+            return idx
+        docs, fps = set(), set()
+        playlist = self._lib_liked_playlist(False)
+        for track in (playlist or {}).get("tracks", []):
+            with tolerated():
+                x = int(track.get("x", 0) or 0)
+                if x:
+                    docs.add(x)
+                fp = self._fp_of(track.get("t"), track.get("a"), track.get("s"))
+                if fp:
+                    fps.add(fp)
+        idx = (keys, docs, fps)
+        self._liked_idx = idx
+        return idx
+
     def _is_track_liked(self, msg):
         if msg is None:
             return False
         try:
-            return (int(msg.getId()), int(msg.getDialogId())) in self._liked_keys()
+            keys, docs, fps = self._liked_index()
+            if (int(msg.getId()), int(msg.getDialogId())) in keys:
+                return True
+            doc, fp = self._content_ids(msg)
+            return (doc is not None and doc in docs) or (fp is not None and fp in fps)
         except Exception:
             return False
 
@@ -600,14 +1201,22 @@ class _PluginLibrarySync:
             return False
         try:
             key = (int(msg.getId()), int(msg.getDialogId()))
+            doc, fp = self._content_ids(msg)
             playlist = self._lib_liked_playlist(True)
             tracks = playlist.setdefault("tracks", [])
-            for index, track in enumerate(tracks):
+
+            def same(track):
                 if (int(track.get("i", 0)), int(track.get("d", 0))) == key:
-                    del tracks[index]
-                    self._lib_save()
-                    self._liked_changed()
-                    return False
+                    return True
+                if doc is not None and int(track.get("x", 0) or 0) == doc:
+                    return True
+                return fp is not None and self._fp_of(track.get("t"), track.get("a"), track.get("s")) == fp
+            kept = [t for t in tracks if not same(t)]
+            if len(kept) != len(tracks):
+                tracks[:] = kept
+                self._lib_save()
+                self._liked_changed()
+                return False
             tracks.insert(0, self._lib_track(msg))
             self._lib_save()
             self._liked_changed()
@@ -629,7 +1238,7 @@ class _PluginLibrarySync:
         with tolerated():
             threading.Thread(target=persist, daemon=True, name="smq-like-cache").start()
         with tolerated():
-            if not self._is_downloaded(msg):
+            if self.get_setting("download_on_like", False) and not self._is_downloaded(msg):
                 self._start_download(msg)
 
     def _lib_protected(self, pl):
@@ -640,6 +1249,8 @@ class _PluginLibrarySync:
         if self._lib_protected(self._lib_pl(pid)):
             return
         d = self._lib_data()
+        if (self._lib_pl(pid) or {}).get("smart"):
+            d.setdefault("smart_off", []).append(pid)  # deleted by the user: don't regenerate
         d["playlists"] = [p for p in d["playlists"] if p["id"] != pid]
         if d.get("last") == pid:
             d["last"] = d["playlists"][0]["id"] if d["playlists"] else None
@@ -662,6 +1273,8 @@ class _PluginLibrarySync:
             for c in d["chats"]:
                 with tolerated():
                     did, tid, acc = int(c["d"]), int(c.get("t") or 0), int(c.get("a", 0) or 0)
+                    if c.get("s"):
+                        continue
                     if not self._dialog_title(did, acc) or (tid and not self._topic_title(did, tid, acc)):
                         continue
                     new = self._auto_queue_name(did, tid, None, acc)
@@ -680,20 +1293,45 @@ class _PluginLibrarySync:
         return changed
 
     def _lib_add_chat(self, dialog_id, topic_id, name, account=0) -> bool:
+        if int(dialog_id) > 0 and not int(topic_id or 0) and not self._lib_is_bot(dialog_id, account):
+            if self._lib_saved_account(dialog_id, account) is not None:
+                return self._lib_restore_saved(int(dialog_id))
+            self._friend_add_profile({"userId": int(dialog_id), "account": int(account or 0)})
+            return False
         d = self._lib_data()
         for c in d["chats"]:
             if c["d"] == int(dialog_id) and c["t"] == int(topic_id or 0):
                 c.setdefault("a", int(account))
+                if not c.get("u"):
+                    u = self._chat_username(account, dialog_id)
+                    if u:
+                        c["u"] = u
+                        self._lib_save()
+                if self._lib_rebind(c, prefer=int(account)):
+                    return True
                 return False
-        d["chats"].append({"d": int(dialog_id), "t": int(topic_id or 0),
-       "n": name, "a": int(account)})
+        entry = {"d": int(dialog_id), "t": int(topic_id or 0),
+       "n": name, "a": int(account)}
+        u = self._chat_username(account, dialog_id)
+        if u:
+            entry["u"] = u
+        d["chats"].append(entry)
         self._artist_dirty = True
         self._lib_save()
         self._request_library_refresh()
         return True
 
+    def _lib_drop_tmp(self, key):
+        c = next((c for c in self._lib_data()["chats"] if (c["d"], c["t"]) == tuple(key)), None)
+        if c is not None and c.get("tmp"):
+            self._lib_remove_chat(c["d"], c["t"])
+
     def _lib_remove_chat(self, dialog_id, topic_id):
         d = self._lib_data()
+        if any(c.get("s") and c["d"] == int(dialog_id) and c["t"] == int(topic_id or 0) for c in d["chats"]):
+            ns = d.setdefault("no_saved", [])
+            if int(dialog_id) not in ns:
+                ns.append(int(dialog_id))
         d["chats"] = [c for c in d["chats"] if not (c["d"] == int(dialog_id) and c["t"] == int(topic_id or 0))]
         self._lib_save()
         try:
@@ -750,7 +1388,13 @@ class _PluginLibrarySync:
         with tolerated():
             mc = self._get_mc()
             pl = self._get_playlist(mc) if mc is not None else None
-            for i in range(int(pl.size()) if pl is not None else 0):
+            n = int(pl.size()) if pl is not None else 0
+            sig = (id(pl), n)
+            last = self.__dict__.get("_cq_sig")
+            if last is not None and last[0] == sig and time.monotonic() - last[1] < 20.0:
+                return  # same queue as the last scan a moment ago: every message in it is already cached
+            self._cq_sig = (sig, time.monotonic())
+            for i in range(n):
                 m = pl.get(i)
                 k = self._msg_key(m) if m is not None else None
                 if k:
@@ -765,6 +1409,9 @@ class _PluginLibrarySync:
         def work():
             msgs = []
             with tolerated():
+                nonlocal acc, h
+                if friend:
+                    acc, h = self._friend_ensure(friend)
                 inp = self._pm_input_user(uid, h, acc)
                 docs = self._pm_get_saved_music(acc, inp, lambda: False, lambda _t: None)
                 for index, doc in enumerate(docs):
@@ -793,12 +1440,35 @@ class _PluginLibrarySync:
         self._resolver.request_tracks(
        tracks, on_done=lambda: on_done([self._msg_cache.get(k) for k in keys]))
 
+    def _queue_size_fits(self, n):
+        """Jumping inside the current queue only makes sense while it still mirrors its source. Once the
+        user has added or removed a lot, the picked track's neighbours are no longer the source's."""
+        if not n:
+            return True
+        if self._queue_expected_count or self._qghost or self.__dict__.get("_queue_build_state") is not None:
+            return True  # still being built: its size is legitimately partial
+        mc = self._get_mc()
+        pl = self._get_playlist(mc) if mc is not None else None
+        q = int(pl.size()) if pl is not None else 0
+        if q <= 0:
+            return True
+        return abs(q - n) <= max(3, int(0.2 * max(q, n)))
+
     def _lib_fast_jump(self, keys, mode, start, shuffle, name, source_key, msgs=None):
         if mode != "play" or self._offline_active():
             return False
         try:
             scope = source_key or ("library", name or strings("library"))
             if self._queue_scope_key is None or self._src_canon(self._queue_scope_key) != self._src_canon(scope):
+                return False
+            if scope[0] in _VOLATILE_SCOPES and not self._queue_has_all(keys, msgs):
+                return False  # Recently Played / stats lists change with every play: same label, different tracks
+            n = None
+            if keys is not None:
+                n = len([k for k in keys if k not in self._msg_missing])
+            elif msgs is not None:
+                n = len([x for x in msgs if x is not None])
+            if not self._queue_size_fits(n):
                 return False
             if start is None or shuffle:
                 return self._lib_fast_restart(keys, msgs, start, shuffle)
@@ -817,6 +1487,29 @@ class _PluginLibrarySync:
             return True
         except Exception:
             return False
+
+    def _queue_has_all(self, keys, msgs):
+        """True only when every track of the section as it is NOW is already in the playing queue.
+
+        Volatile sections (Recently Played, listening stats) keep the same scope key while their content
+        moves on, so reusing the old queue (and appending the tapped track to it) mixed unrelated tracks
+        into a queue still labelled with that section."""
+        mc = self._get_mc()
+        pl = self._get_playlist(mc) if mc is not None else None
+        if pl is None or int(pl.size()) == 0:
+            return False
+        if keys is None:
+            keys = [self._msg_key(x) for x in (msgs or ()) if x is not None]
+        want = {k for k in keys if k is not None and k not in self._msg_missing}
+        if not want:
+            return False
+        have = set()
+        for i in range(int(pl.size())):
+            m = pl.get(i)
+            k = self._msg_key(m) if m is not None else None
+            if k is not None:
+                have.add(k)
+        return want <= have
 
     def _lib_fast_restart(self, keys, msgs, start, shuffle):
         if self.__dict__.get("_queue_build_state") is not None:
@@ -910,17 +1603,19 @@ class _PluginLibrarySync:
                 else:
                     self._bulletin(strings("those_tracks_arent_available_any_more"), error=True)
                 return
-            if missing:
+            self._lib_play_msgs(have, mode, start, shuffle, name, source_key=source_key, _jump_tried=True)
+            if missing:  # tell about the ones that didn't make it only once the song is on its way
                 gone = sum(1 for k, m in zip(keys, msgs) if m is None and k in self._msg_missing)
                 if gone:
-                    self._bulletin(strings("n_tracks_unavailable_deleted_or_too", gone))
-                elif missing - gone:
-                    n = missing - gone
-                    self._bulletin(strings("n_tracks_couldnt_be_loaded_check", n))
-            self._lib_play_msgs(have, mode, start, shuffle, name, source_key=source_key, _jump_tried=True)
+                    note = strings("n_tracks_unavailable_deleted_or_too", gone)
+                else:
+                    note = strings("n_tracks_couldnt_be_loaded_check", missing - gone)
+                self._post(lambda t=note: self._bulletin(t), 2500 if mode == "play" else 0)
         cache, gone = self._msg_cache, self._msg_missing
         unresolved = any(k not in cache and k not in gone for k in keys)
-        if unresolved:
+        tapped = (int(start[0]), int(start[1])) if (mode == "play" and start is not None) else None
+        if unresolved and not (tapped is not None and tapped in cache):
+            # the player's own queue is only worth scanning when it may hold the tapped track
             self._lib_cache_queue()
             unresolved = any(k not in cache and k not in gone for k in keys)
         for k in keys:
@@ -1206,6 +1901,9 @@ class _PluginLibrarySync:
                     message = None
                 if message is None:
                     continue
+                with tolerated():
+                    if self._dead_msg(message):  # file-system checks: fine here, we're on the worker
+                        continue
                 batch.append((idx, message))
                 if len(batch) >= 64:
                     current = list(batch)

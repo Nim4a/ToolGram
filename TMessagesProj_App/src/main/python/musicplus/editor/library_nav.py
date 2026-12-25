@@ -1,3 +1,4 @@
+import time
 import json
 import threading
 from ..compat import (
@@ -15,6 +16,7 @@ from ..android import _PIN_ICONS, _backcb_proxy, _cls, _mix, _viewlong_proxy, _w
 from ..glass import _PillRow
 from ..stores import _IndexedTrackView
 from ..safe import tolerated
+from .. import artbg as _artbg
 
 
 class _QueueEditorLibraryNav:
@@ -24,7 +26,7 @@ class _QueueEditorLibraryNav:
         return self.tab == "library" and self.lib_state != ("home", None)
 
     def _lib_selecting(self):
-        return bool(self.lib_sel_mode) and self.tab == "library"
+        return bool(self.lib_sel_mode) and self._lib_tab()
 
     def _lib_back_or(self, fallback):
         if self._lib_selecting():
@@ -88,6 +90,14 @@ class _QueueEditorLibraryNav:
     def _update_library_search_button(self):
         with tolerated():
             if hasattr(self, "hdr_search"):
+                if self.tab == "queue":
+                    self.hdr_search.setContentDescription(
+                 strings("close_queue_search") if self._qs_active else strings("search_queue"))
+                    return
+                if self.tab == "lyrics":
+                    self.hdr_search.setContentDescription(
+                 strings("close_lyrics_search") if self.lyr_search_on else strings("lyrics_search_hint"))
+                    return
                 self.hdr_search.setContentDescription(
              strings("close_library_search") if self.lib_search_active else strings("search_library"))
 
@@ -124,6 +134,12 @@ class _QueueEditorLibraryNav:
             imm.hideSoftInputFromWindow(self.lib_search_input.getWindowToken(), 0)
 
     def _toggle_library_search(self):
+        if self.tab == "lyrics":
+            self._lyr_toggle_search()
+            return
+        if self.tab == "queue":
+            self._toggle_queue_search()
+            return
         if not self.lib_search_active:
             self._set_library_search(True, focus=True)
         else:
@@ -141,14 +157,31 @@ class _QueueEditorLibraryNav:
             if select is not None:
                 sel[str(ref)] = select
         prev = self.lib_state
+        if prev and prev[0] == "friend" and prev != (kind, ref):
+            with tolerated():
+                self.p._lib_drop_tmp_friend(prev[1])
+        if prev and prev[0] == "chat" and prev != (kind, ref):
+            with tolerated():
+                self.p._lib_drop_tmp(tuple(prev[1]))
         if prev and prev[0] == "pl" and prev != (kind, ref):
             self.__dict__.get("_pl_ghosts", {}).pop(prev[1], None)
+            with tolerated():
+                pend = self.__dict__.get("_pl_pending", {}).pop(prev[1], None)
+                if pend:
+                    self.p._unavail_close_prompt(prev[1], pend)
         self.lib_state = (kind, ref)
+        if kind == "friend" and prev != (kind, ref):
+            with tolerated():
+                self.__dict__.setdefault("_ftab_now", {}).pop(int(ref), None)  # entering a friend: start on All
+        opening_profile = kind == "pl" and ref == "profile" and prev != (kind, ref)
         self.lib_confirm = None
         self.lib_resolved.clear()
         self.lib_track_loader = None
         self._lib_reset_selection(None)
         self._lib_render()
+        if opening_profile:
+            with tolerated():
+                self.p._pp_open_sync()
         with tolerated():
             self.lib_sv.scrollTo(0, 0)
         if (kind, ref) != self.__dict__.get("_lib_nav_last"):
@@ -158,7 +191,7 @@ class _QueueEditorLibraryNav:
     def _lib_nav_anim(self, back=False):
         try:
             root = self.lib_page_root
-            if self.tab != "library" or self._tab_anim is not None or self._tab_post is not None:
+            if not self._lib_tab() or self._tab_anim is not None or self._tab_post is not None:
                 return
             w = int(root.getWidth()) or int(self.stage.getWidth())
             if w <= 0:
@@ -179,6 +212,8 @@ class _QueueEditorLibraryNav:
         with tolerated():
             self.p._lib_sync_names()
         self.lib_loaded = True
+        with tolerated():
+            self.p._lib_rebind_all()
         self.lib_queue_cache_ready = False
         self.lib_box.removeAllViews()
         with tolerated():
@@ -192,9 +227,9 @@ class _QueueEditorLibraryNav:
             self.lib_root.setPadding(0, self.dp(2), 0, self.dp(14))
         with tolerated():
             self.lib_detail_header_host.removeAllViews()
-            is_detail = self.lib_state[0] != "home"
+            is_detail = self._lib_is_detail()
             self.lib_detail_header_host.setVisibility(0 if is_detail else 8)
-            self.main_header.setVisibility(8 if is_detail and self.tab == "library" else 0)
+            self.main_header.setVisibility(8 if is_detail and self._lib_tab() else 0)
         self.lib_covers = []
         if len(self.__dict__.get("_lib_cvc", ())) > 120:
             self._lib_cvc.clear()
@@ -216,6 +251,10 @@ class _QueueEditorLibraryNav:
                 self._lib_friend_view(ref)
             elif kind == "artist":
                 self._lib_artist_view(ref)
+            elif kind == "local":
+                self._lib_local_view(ref)
+            elif kind == "stats":
+                self._lib_stats_view(ref)
             elif kind == "home" and self.lib_search_active and self.lib_search_query.strip():
                 self._lib_search_results()
             else:
@@ -274,6 +313,17 @@ class _QueueEditorLibraryNav:
           .setDuration(220).start()
 
     def _lib_on_scroll(self):
+        run = self.__dict__.get("_lib_trail")
+        if run is None:
+            run = self._lib_trail = self.Run(self._lib_scroll_work)
+        self.handler.removeCallbacks(run)
+        if time.monotonic() - self.__dict__.get("_lib_worked", 0.0) >= 0.08:
+            self._lib_scroll_work()
+        else:
+            self.handler.postDelayed(run, 90)
+
+    def _lib_scroll_work(self):
+        self._lib_worked = time.monotonic()
         self._mini_follow(self.lib_sv)
         with tolerated():
             self._lib_fab_scroll()
@@ -397,7 +447,18 @@ class _QueueEditorLibraryNav:
         if refresh or not getattr(self, "lib_queue_cache_ready", False):
             self.p._lib_cache_queue()
             self.lib_queue_cache_ready = True
-        return [self.p._msg_cache.get((int(t["i"]), int(t["d"]))) for t in tracks]
+        out = []
+        for t in tracks:
+            m = self.p._msg_cache.get((int(t["i"]), int(t["d"])))
+            if m is None and int(t["d"]) == 7770000001:
+                with tolerated():
+                    t2 = dict(t)
+                    if not t2.get("lf"):
+                        t2["lf"] = self.p._local_path_for(int(t["i"]))
+                    if t2.get("lf"):
+                        m = self.p._local_msg(t2)
+            out.append(None if (m is not None and self.p._dead_msg(m)) else m)
+        return out
 
     def _lib_label(self, left, right="", action=None, action_description=strings("sort"), extra=None):
         LL = jclass("android.widget.LinearLayout")
@@ -423,6 +484,41 @@ class _QueueEditorLibraryNav:
         tv = self._text(text, 13, self.c_sub)
         tv.setPadding(self.dp(self.ROW_PAD_START), self.dp(6), self.dp(16), self.dp(10))
         self.lib_box.addView(tv, self.LP(-1, -2))
+
+    def _lib_tail_row(self, label, cb, busy=False, glyph=("msg_retry", "ic_refresh", "msg_reset"), top_dp=10):
+        """The one 'load more / sync / rescan' element for list tails: a centered tonal pill with a
+        small icon (a spinner while busy) and one short label. No cover tile, no subtitle."""
+        LL = jclass("android.widget.LinearLayout")
+        GD = _cls("android.graphics.drawable.GradientDrawable")
+        wrap = LL(self.act)
+        wrap.setGravity(17)
+        pill = LL(self.act)
+        pill.setOrientation(0)
+        pill.setGravity(16)
+        pill.setPadding(self.dp(14), 0, self.dp(18), 0)
+        bg = GD()
+        bg.setColor(_mix(self.c_item, self.c_accent, 0.14))
+        bg.setCornerRadius(float(self.dp(20)))
+        pill.setBackground(bg)
+        if busy:
+            lead = _cls("android.widget.ProgressBar")(self.act)
+            with tolerated():
+                lead.setIndeterminateTintList(_cls("android.content.res.ColorStateList").valueOf(self.c_accent))
+            lead.setPadding(self.dp(1), self.dp(1), self.dp(1), self.dp(1))
+        else:
+            lead = self._glyph_icon(glyph, self.c_accent, pad=0, size=16)
+        pill.addView(lead, self.LP(self.dp(16), self.dp(16)))
+        tv = self._text(label, 14, self.c_accent, bold=True, single=True)
+        tv.setPadding(self.dp(8), 0, 0, 0)
+        pill.addView(tv, self.LP(-2, -2))
+        pill.setAlpha(0.7 if busy else 1.0)
+        pill.setContentDescription(str(label))
+        if not busy:
+            pill.setOnClickListener(self.Click(lambda v: cb()))
+        wrap.addView(pill, self.LP(-2, self.dp(40)))
+        lp = self.LP(-1, -2)
+        lp.setMargins(0, self.dp(top_dp), 0, self.dp(4))
+        self.lib_box.addView(wrap, lp)
 
     def _lib_detail_header(self, title, meta, back_cb, menu_cb,
     avatar_did=None, avatar_acc=0, avatar_view=None, sync_pid=None, sync_action=None):
@@ -485,17 +581,14 @@ class _QueueEditorLibraryNav:
             self.lib_detail_header_host.removeAllViews()
             self.lib_detail_header_host.addView(row, self.LP(-1, -2))
             self.lib_detail_header_host.setVisibility(0)
-            if self.tab == "library":
+            if self._lib_tab():
                 self.main_header.setVisibility(8)
         except Exception:
             self.lib_box.addView(row, self.LP(-1, -2))
 
     def _sync_pct_set(self, pct):
+        # the sync circle shows only the spinner now (no percentage); kept so callers stay valid
         self._sync_pct_last = int(pct)
-        tv = self.__dict__.get("_sync_pct_tv")
-        if tv is not None:
-            with tolerated():
-                tv.setText("%d%%" % int(pct))
 
     def _lib_sync_btn(self, pid, action=None):
         p = self.p
@@ -682,7 +775,7 @@ class _QueueEditorLibraryNav:
                 with tolerated():
                     current_chat_key = (key[1] if isinstance(key, tuple) and len(key) > 1
                 and key[0] == "chat" else None)
-                    if self.tab == "library" and self.lib_state == ("chat", current_chat_key):
+                    if self._lib_tab() and self._lib_on_chat(current_chat_key):
                         current_jobs = self.__dict__.get("_lib_count_jobs", {})
                         if key not in current_jobs and entry.get("cn") == n and entry.get("cm") == int(minutes or 0):
                             if self.lib_detail_meta is not None:
@@ -705,17 +798,30 @@ class _QueueEditorLibraryNav:
         lp.setMargins(0, 0 if first else self.dp(2), 0, 0)
         self.lib_box.addView(row, lp)
 
-    def _lib_set_chat_avatar(self, view, dialog_id, account=0, size=None, ok=None, note=True, big=0):
+    def _lib_set_chat_avatar(self, view, dialog_id, account=0, size=None, ok=None, note=True, big=0, fail=None):
         try:
             if big:
                 self.__dict__.setdefault("_av_big", {})[id(view)] = int(big)
             Long = jclass("java.lang.Long")
-            MC = find_class("org.telegram.messenger.MessagesController").getInstance(int(account))
+            if self._lib_is_saved(dialog_id, account):
+                Av = find_class("org.telegram.ui.Components.AvatarDrawable")
+                saved = Av()
+                try:
+                    saved.setAvatarType(int(Av.AVATAR_TYPE_SAVED))
+                except Exception:
+                    saved.setAvatarType(1)
+                view.getImageReceiver().setImageBitmap(saved)
+                return True
             did = int(dialog_id)
+            account = self._av_account(did, account)
+            MC = find_class("org.telegram.messenger.MessagesController").getInstance(int(account))
             obj = MC.getChat(Long.valueOf(-did)) if did < 0 else MC.getUser(Long.valueOf(did))
             if obj is None:
+                if self._av_use_cached(view, did):
+                    return True
                 if note:
                     self._av_note(view, did, int(account), ok)
+                    self._av_watch(view, did, ok, fail, True)
                 return False
             Avatar = find_class("org.telegram.ui.Components.AvatarDrawable")
             drawable = Avatar()
@@ -733,8 +839,13 @@ class _QueueEditorLibraryNav:
                     if loc is not None:
                         px = max(64, min(int(big), 640))
                         view.setImage(loc, f"{px}_{px}", drawable, obj)
-            if note and self._av_empty(obj):
+            empty = self._av_empty(obj)
+            if note and empty:
+                if self._av_use_cached(view, did):
+                    return True
                 self._av_note(view, did, int(account), ok)
+            if note:
+                self._av_watch(view, did, ok, fail, not empty)
             if size and did < 0 and bool(getattr(obj, "forum", False)):
                 view.setRoundRadius(int(size * 0.3))
             return True
@@ -747,6 +858,126 @@ class _QueueEditorLibraryNav:
             return ph is None or "Empty" in str(ph.getClass().getName())
         except Exception:
             return True
+
+    def _av_account(self, did, account):
+        """A logged-in account that actually knows this chat: the saved one may be logged out, and a
+        logged-out account can't download the picture (it showed during a scan, then vanished)."""
+        account = int(account or 0)
+        try:
+            UC = find_class("org.telegram.messenger.UserConfig")
+            MCc = find_class("org.telegram.messenger.MessagesController")
+            Long = jclass("java.lang.Long")
+            live = [a for a in range(int(UC.MAX_ACCOUNT_COUNT)) if self.p._acc_live(a)]
+            def knows(a):
+                try:
+                    mc = MCc.getInstance(a)
+                    o = mc.getChat(Long.valueOf(-did)) if did < 0 else mc.getUser(Long.valueOf(did))
+                    return o is not None
+                except Exception:
+                    return False
+            if account in live and knows(account):
+                return account
+            for a in live:
+                if a != account and knows(a):
+                    return a
+            if account in live:
+                return account
+            if live:
+                return int(UC.selectedAccount) if int(UC.selectedAccount) in live else live[0]
+        except Exception:
+            pass
+        return account
+
+    def _av_dir(self):
+        ctx = find_class("org.telegram.messenger.ApplicationLoader").applicationContext
+        d = jclass("java.io.File")(ctx.getCacheDir(), "musicplus_avatars")
+        if not bool(d.exists()):
+            d.mkdirs()
+        return d
+
+    def _av_cached(self, did):
+        mem = self.__dict__.setdefault("_av_bmps", {})
+        b = mem.get(did)
+        if b is not None:
+            return b
+        with tolerated():
+            f = jclass("java.io.File")(self._av_dir(), "%d.jpg" % did)
+            if bool(f.exists()):
+                BF = jclass("android.graphics.BitmapFactory")
+                path = str(f.getAbsolutePath())
+                opts = jclass("android.graphics.BitmapFactory$Options")()
+                opts.inJustDecodeBounds = True
+                BF.decodeFile(path, opts)
+                side = max(int(opts.outWidth), int(opts.outHeight), 1)
+                sample = 1
+                while side // (sample * 2) >= 256:
+                    sample *= 2
+                opts = jclass("android.graphics.BitmapFactory$Options")()
+                opts.inSampleSize = sample
+                b = BF.decodeFile(path, opts)
+                if b is not None:
+                    mem[did] = b
+                    while len(mem) > 150:
+                        mem.pop(next(iter(mem)), None)
+                    return b
+        return None
+
+    def _av_use_cached(self, view, did):
+        b = self._av_cached(did)
+        if b is None:
+            return False
+        try:
+            view.setImageBitmap(b)
+            return True
+        except Exception:
+            return False
+
+    def _av_loaded(self, view):
+        try:
+            return bool(view.getImageReceiver().hasNotThumb())
+        except Exception:
+            return False
+
+    def _av_save(self, view, did):
+        """Keep the picture once it has really loaded, so a later failure can fall back to it."""
+        done = self.__dict__.setdefault("_av_saved", set())
+        if did in done:
+            return
+        with tolerated():
+            bmp = view.getImageReceiver().getBitmap()
+            if bmp is None:
+                return
+            w, h = int(bmp.getWidth()), int(bmp.getHeight())
+            if w <= 0 or h <= 0:
+                return
+            r = min(1.0, 160.0 / float(max(w, h)))
+            small = jclass("android.graphics.Bitmap").createScaledBitmap(
+                bmp, max(1, int(w * r)), max(1, int(h * r)), True) if r < 1.0 else bmp
+            f = jclass("java.io.File")(self._av_dir(), "%d.jpg" % did)
+            out = jclass("java.io.FileOutputStream")(f)
+            try:
+                small.compress(jclass("android.graphics.Bitmap$CompressFormat").JPEG, 88, out)
+            finally:
+                out.close()
+            self.__dict__.setdefault("_av_bmps", {})[did] = small
+            done.add(did)
+
+    def _av_watch(self, view, did, ok, fail, expect_photo):
+        def check(final):
+            with tolerated():
+                if self._av_loaded(view):
+                    self._av_save(view, did)
+                    if ok is not None:
+                        ok()
+                    return
+                if self._av_use_cached(view, did):
+                    if ok is not None:
+                        ok()
+                    return
+                if final and expect_photo and fail is not None:
+                    fail()
+        for ms, final in ((1800, False), (5500, True)):
+            self.handler.postDelayed(self.Run(lambda f=final: check(f)), ms)
 
     def _av_note(self, view, did, acc, ok):
         with tolerated():
@@ -834,14 +1065,26 @@ class _QueueEditorLibraryNav:
         bg.setColor(_mix(self.c_item, self.c_accent, 0.2))
         bg.setCornerRadius(radius)
         tile.setBackground(bg)
-        glyph = self._glyph_icon(("msg_groups", "msg_discussion", "msg_channel"), self.c_accent, pad=max(6, int(size / max(self.density, 1.0) * 0.28)), size=18)
+        saved = self._lib_is_saved(dialog_id, account)
+        names = ("msg_saved", "menu_saved", "filter_private") if saved else ("msg_groups", "msg_discussion", "msg_channel")
+        glyph = self._glyph_icon(names, self.c_accent, pad=max(6, int(size / max(self.density, 1.0) * (0.25 if saved else 0.28))), size=18)
         tile.addView(glyph, FLP(-1, -1))
+        if saved:
+            return tile  # Saved Messages: our own bookmark tile, Telegram's SAVED avatar drawable renders badly at these sizes
         with tolerated():
             avatar = find_class("org.telegram.ui.Components.BackupImageView")(self.act)
             avatar.setRoundRadius(int(radius))
             tile.addView(avatar, FLP(-1, -1))
-            if self._lib_set_chat_avatar(avatar, dialog_id, account, size, lambda: glyph.setVisibility(8),
-          True, int(size) if big else 0):
+            def shown():
+                with tolerated():
+                    avatar.setVisibility(0)
+                    glyph.setVisibility(8)
+            def failed():
+                with tolerated():
+                    avatar.setVisibility(8)
+                    glyph.setVisibility(0)
+            if self._lib_set_chat_avatar(avatar, dialog_id, account, size, shown,
+          True, int(size) if big else 0, failed):
                 glyph.setVisibility(8)
         return tile
 
@@ -869,6 +1112,13 @@ class _QueueEditorLibraryNav:
             if user is not None and bool(getattr(user, "bot", False)):
                 return "Bot"
         return "Private chat"
+
+    def _lib_is_saved(self, dialog_id, account=0):
+        try:
+            did = int(dialog_id)
+            return did > 0 and did == int(find_class("org.telegram.messenger.UserConfig").getInstance(int(account)).getClientUserId())
+        except Exception:
+            return False
 
     def _lib_is_forum(self, dialog_id, account=0):
         try:
@@ -902,7 +1152,7 @@ class _QueueEditorLibraryNav:
                 parent.post(self.Run(cap))
 
     def _chip_row(self, rowkey, chips, sel_idx, on_pick, parent=None, row_width_dp=None,
-    margins_dp=None, index=-1):
+    margins_dp=None, index=-1, fill=False):
         HSV = _cls("android.widget.HorizontalScrollView")
         LL = _cls("android.widget.LinearLayout")
         FL = _cls("android.widget.FrameLayout")
@@ -911,6 +1161,8 @@ class _QueueEditorLibraryNav:
         sv = HSV(self.act)
         sv.setHorizontalScrollBarEnabled(False)
         sv.setOverScrollMode(2)
+        if fill:
+            sv.setFillViewport(True)
         box = GD()
         box.setColor(self.c_item)
         box.setCornerRadius(float(self.dp(19)))
@@ -936,7 +1188,10 @@ class _QueueEditorLibraryNav:
             cell = LL(self.act)
             cell.setOrientation(0)
             cell.setGravity(17)
-            cell.setPadding(self.dp(ch.get("pad_l", 12)), 0, self.dp(14), 0)
+            if fill:
+                cell.setPadding(self.dp(6), 0, self.dp(6), 0)
+            else:
+                cell.setPadding(self.dp(ch.get("pad_l", 12)), 0, self.dp(14), 0)
             lead = ch.get("lead")
             if lead is not None and callable(lead) and not hasattr(lead, "getClass"):
                 lead = lead(sv)
@@ -951,14 +1206,16 @@ class _QueueEditorLibraryNav:
                     tv.setMaxWidth(self.dp(ch["max_w"]))
             cell.addView(tv, self.LP(-2, -2))
             cell.setOnClickListener(self.Click(lambda v, ii=i: pick(ii)))
-            lp = self.LP(-2, -1)
+            lp = self.LP(0 if fill else -2, -1)
+            if fill:
+                lp.weight = 1.0
             if i:
                 lp.setMargins(self.dp(2), 0, 0, 0)
             inner.addView(cell, lp)
             cells.append(cell)
             labels.append(tv)
-        content.addView(inner, FLP(-2, -1))
-        sv.addView(content, FLP(-2, -1))
+        content.addView(inner, FLP(-1 if fill else -2, -1))
+        sv.addView(content, FLP(-1 if fill else -2, -1))
         pr = _PillRow(self, pill, cells, labels)
         memo = self.__dict__.setdefault("_chip_prev", {})
         def pick(i):
@@ -1000,6 +1257,7 @@ class _QueueEditorLibraryNav:
         art = find_class("org.telegram.ui.Components.BackupImageView")(self.act)
         art.setRoundRadius(self.dp(radius_dp))
         cover.addView(art, FLP(-1, -1))
+        _artbg.bind(art, cover, cbg, glyph)
         if row is not None:
             self.lib_covers.append({"art": art, "m": m, "scrim": None, "glyph": glyph,
           "row": row, "done": False})
@@ -1049,7 +1307,7 @@ class _QueueEditorLibraryNav:
         except Exception:
             return
         self.handler.postDelayed(self.Run(
-       lambda: self._lib_render() if self.lib_state == ("chat", tuple(key)) else None), 1500)
+       lambda: self._lib_render() if self._lib_on_chat(key) else None), 1500)
 
     def _lib_topic_icon(self, did, tid, acc):
         FL = _cls("android.widget.FrameLayout")
@@ -1123,7 +1381,7 @@ class _QueueEditorLibraryNav:
                             current = p._chat_track_cache.get(key)
                             if current is msgs and self.lib_streams.get(key) is None:
                                 groups_cache[key] = (id(msgs), n, built)
-                                if self.tab == "library" and self.lib_state == ("chat", key):
+                                if self._lib_tab() and self._lib_on_chat(key):
                                     self._lib_render()
                         finally:
                             if pending.get(key) == signature:
@@ -1283,6 +1541,12 @@ class _QueueEditorLibraryNav:
                 self.p.set_setting("pinned_artists", json.dumps(shown_keys + [k for k in pinned if k not in shown_keys]))
                 self._lib_render()
                 return True
+            if group == "local":
+                shown_keys = [rid for _rr, rid in self.lib_reorder_rows.get(group, []) if rid != item_id]
+                shown_keys.insert(max(0, min(len(shown_keys), target)), item_id)
+                self._lib_local_reorder(shown_keys)
+                self._lib_render()
+                return True
             data = self.p._lib_data().get(group, [])
             source = next((i for i, item in enumerate(data)
           if (item.get("id") if group == "playlists" else
@@ -1384,6 +1648,7 @@ class _QueueEditorLibraryNav:
                 art = BIV(self.act)
                 art.setRoundRadius(self.dp(12))
                 tile.addView(art, FLP(-1, -1))
+                _artbg.bind(art, tile, bg, gl)
                 self.lib_covers.append({"art": art, "m": covers[0], "scrim": None, "glyph": gl,
              "row": row, "done": False})
         return tile
@@ -1391,7 +1656,7 @@ class _QueueEditorLibraryNav:
     def _lib_row(self, title, sub, cb, first, last, glyph=("files_music", "msg_filled_data_music", "msg_music", "msg_media"), cover_m=None,
     avatar_did=None, avatar_acc=0, reorder_type=None, reorder_id=None,
     cover_ms=None, action_icon=None, description=None, tile_fn=None,
-    pin=None, top_margin_dp=0, type_icons=None, long_cb=None, icon_start=False):
+    pin=None, top_margin_dp=0, type_icons=None, long_cb=None, icon_start=False, right_text=None):
         LL = jclass("android.widget.LinearLayout")
         action = action_icon is not None
         row = LL(self.act)
@@ -1399,7 +1664,7 @@ class _QueueEditorLibraryNav:
         row.setGravity(16)
         row.setMinimumHeight(self.H)
         row.setPadding(self.dp(self.ROW_PAD_START), 0,
-       self.dp(4 if (reorder_type or pin) else 14), 0)
+       self.dp(4 if (reorder_type or pin or long_cb is not None) else 14), 0)
         row.setBackground(self._group_bg(self.c_item, first, last))
         cd = self.dp(self.COVER_DP)
         if tile_fn is not None:
@@ -1422,6 +1687,10 @@ class _QueueEditorLibraryNav:
             info.addView(self._text(sub, 14, self.c_sub if action else self.c_accent, single=True),
           self.LP(-1, -2))
         row.addView(info, self.LP(0, -1, 1.0))
+        if right_text:
+            rt = self._text(str(right_text), 15, self.c_text, bold=True, single=True)
+            rt.setPadding(self.dp(6), 0, self.dp(2), 0)
+            row.addView(rt, self.LP(-2, -2))
         if reorder_type and reorder_id is not None:
             handle = self._drag_handle(strings("drag_to_reorder"))
             row.addView(handle, self.LP(self.dp(40), -1))
@@ -1438,6 +1707,11 @@ class _QueueEditorLibraryNav:
             pin_iv.setContentDescription(strings("unpin_artist") if pinned else strings("pin_artist"))
             pin_iv.setOnClickListener(self.Click(lambda v: pin_cb()))
             row.addView(pin_iv, self.LP(self.dp(40), -1))
+        if long_cb is not None:  # visible entry point for the same menu a long-press opens
+            more = self._glyph_icon(("ic_ab_other", "msg_more", "ic_more_vert"), self.c_sub, bold=True)
+            more.setContentDescription(strings("more_options"))
+            more.setOnClickListener(self.Click(lambda v: long_cb()))
+            row.addView(more, self.LP(self.dp(40), -1))
         row.setContentDescription(description or str(title))
         def select_row(v):
             if self.lib_state == ("home", None) and self.lib_search_active and self.lib_search_query.strip():
@@ -1481,7 +1755,10 @@ class _QueueEditorLibraryNav:
 
     def _lib_playlist_entry_row(self, pl, first, last, _unused=None):
         tracks = pl.get("tracks", [])
-        self._lib_row(_pln(pl["name"]), self._lib_tracks_meta(len(tracks), self.p._lib_minutes(tracks)),
+        meta = self._lib_tracks_meta(len(tracks), self.p._lib_minutes(tracks))
+        if pl["id"] == "profile" and self.p._pp_needs_load():
+            meta = strings("tap_to_load")
+        self._lib_row(_pln(pl["name"]), meta,
        (lambda pid=pl["id"]: self._lib_go("pl", pid)),
        first, last,
        cover_ms=None if self._lib_pl_icon(pl) else self._lib_playlist_cover_messages(tracks),
@@ -1499,12 +1776,21 @@ class _QueueEditorLibraryNav:
         circle.setShape(1)
         circle.setColor(self.c_accent)
         lead.setBackground(circle)
+        glyph = None
+        with tolerated():
+            glyph = _cls("android.widget.ImageView")(self.act)
+            glyph.setImageBitmap(self._eq_bars_bitmap())
+            glyph.setColorFilter(-1)
+            pd = int(cd * 0.26)
+            glyph.setPadding(pd, pd, pd, pd)
+            lead.addView(glyph, FLP(-1, -1))
         art = None
         if with_art:
             with tolerated():
                 art = find_class("org.telegram.ui.Components.BackupImageView")(self.act)
                 art.setRoundRadius(cd // 2)
                 lead.addView(art, FLP(-1, -1))
+                _artbg.bind(art, lead, circle, glyph)
         return lead, art
 
     def _lib_pl_icon(self, pl):
@@ -1526,8 +1812,6 @@ class _QueueEditorLibraryNav:
             self.lib_covers.append(c)
             with tolerated():
                 ok = bool(self._lib_embedded(c))
-        if ok and glyph is not None:
-            glyph.setVisibility(8)
         return ok
 
     def _track_row_base(self, m, first, last, title, author, background=True,
@@ -1609,6 +1893,10 @@ class _QueueEditorLibraryNav:
                     play_iv.setColorFilter(-1)
         pp = self.dp(11)
         play_iv.setPadding(pp, pp, pp, pp)
+        with tolerated():
+            g = lead.getChildAt(0)
+            if g is not None and "BackupImageView" not in str(g.getClass().getName()):
+                g.setAlpha(0.0)
         lead.addView(play_iv, FLP(-1, -1))
         return play_iv, play_pp
 
@@ -1637,6 +1925,12 @@ class _QueueEditorLibraryNav:
         arrow.setColorFilter(-1)
         arrow.setPadding(self.dp(3), self.dp(3), self.dp(3), self.dp(3))
         badge.addView(arrow, FLP(-1, -1))
+        warn = IV(self.act)
+        warn.setImageResource(int(self._res("msg_block", "msg_cancel", "msg_close", "ic_close")))
+        warn.setColorFilter(-1)
+        warn.setPadding(self.dp(3), self.dp(3), self.dp(3), self.dp(3))
+        warn.setVisibility(8)
+        badge.addView(warn, FLP(-1, -1))
         spin = _cls("android.widget.ProgressBar")(self.act)
         with tolerated():
             spin.setIndeterminateTintList(_cls("android.content.res.ColorStateList").valueOf(-1))
@@ -1645,4 +1939,5 @@ class _QueueEditorLibraryNav:
         badge.addView(spin, FLP(-1, -1))
         badge.setVisibility(8)
         lead.addView(badge, FLP(self.dp(18), self.dp(18), 85))
-        return {"check": chk, "badge": badge, "arrow": arrow, "spin": spin}
+        return {"check": chk, "badge": badge, "arrow": arrow, "spin": spin,
+                "warn": warn, "bg": badge_bg}

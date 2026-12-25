@@ -35,6 +35,57 @@ public final class ToolGramLocalLimits {
 
     private static final Object LOCK = new Object();
 
+    // TOOLGRAM perf: in-memory parsed cache of the prefs values below. Without it
+    // every isLocalPinned()/isLocalFolder() call re-read and re-parses the whole
+    // stored string, which in dialogs loops costs O(dialogs * pins) and makes the
+    // app sluggish. Writes replace the cached entry; readers only look up.
+    private static final HashMap<String, Object> CACHE = new HashMap<>();
+
+    private static String cacheKey(int account, String key) {
+        return account + ":" + key;
+    }
+
+    private static void cachePut(int account, String key, Object value) {
+        CACHE.put(cacheKey(account, key), value);
+    }
+
+    private static void cacheRemove(int account, String key) {
+        CACHE.remove(cacheKey(account, key));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static LinkedHashMap<Long, Integer> cachedLongIntMap(int account, String key) {
+        Object cached = CACHE.get(cacheKey(account, key));
+        if (cached instanceof LinkedHashMap) {
+            return (LinkedHashMap<Long, Integer>) cached;
+        }
+        LinkedHashMap<Long, Integer> map = readLongIntMap(getPrefs(account), key);
+        cachePut(account, key, map);
+        return map;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ArrayList<Long> cachedLongList(int account, String key) {
+        Object cached = CACHE.get(cacheKey(account, key));
+        if (cached instanceof ArrayList) {
+            return (ArrayList<Long>) cached;
+        }
+        ArrayList<Long> list = readLongList(getPrefs(account), key);
+        cachePut(account, key, list);
+        return list;
+    }
+
+    private static HashSet<String> cachedFolderSet(int account, String key) {
+        Object cached = CACHE.get(cacheKey(account, key));
+        if (cached instanceof HashSet) {
+            return (HashSet<String>) cached;
+        }
+        Set<String> raw = getPrefs(account).getStringSet(key, null);
+        HashSet<String> set = raw != null ? new HashSet<>(raw) : new HashSet<>();
+        cachePut(account, key, set);
+        return set;
+    }
+
     private ToolGramLocalLimits() {
     }
 
@@ -74,9 +125,11 @@ public final class ToolGramLocalLimits {
         return map;
     }
 
-    private static void writeLongIntMap(SharedPreferences prefs, String key, Map<Long, Integer> map) {
+    private static void writeLongIntMap(int account, String key, Map<Long, Integer> map) {
+        SharedPreferences prefs = getPrefs(account);
         if (map == null || map.isEmpty()) {
             prefs.edit().remove(key).apply();
+            cacheRemove(account, key);
             return;
         }
         StringBuilder sb = new StringBuilder();
@@ -87,6 +140,7 @@ public final class ToolGramLocalLimits {
             sb.append(e.getKey()).append(':').append(e.getValue());
         }
         prefs.edit().putString(key, sb.toString()).apply();
+        cachePut(account, key, new LinkedHashMap<>(map));
     }
 
     private static ArrayList<Long> readLongList(SharedPreferences prefs, String key) {
@@ -111,9 +165,11 @@ public final class ToolGramLocalLimits {
         return list;
     }
 
-    private static void writeLongList(SharedPreferences prefs, String key, List<Long> list) {
+    private static void writeLongList(int account, String key, List<Long> list) {
+        SharedPreferences prefs = getPrefs(account);
         if (list == null || list.isEmpty()) {
             prefs.edit().remove(key).apply();
+            cacheRemove(account, key);
             return;
         }
         StringBuilder sb = new StringBuilder();
@@ -124,6 +180,7 @@ public final class ToolGramLocalLimits {
             sb.append(list.get(i));
         }
         prefs.edit().putString(key, sb.toString()).apply();
+        cachePut(account, key, new ArrayList<>(list));
     }
 
     public static void setLocalPinned(int account, int folderId, long dialogId, boolean pinned, int pinnedNum) {
@@ -133,13 +190,13 @@ public final class ToolGramLocalLimits {
         synchronized (LOCK) {
             SharedPreferences prefs = getPrefs(account);
             String key = KEY_LOCAL_PINS_PREFIX + folderId;
-            LinkedHashMap<Long, Integer> map = readLongIntMap(prefs, key);
+            LinkedHashMap<Long, Integer> map = new LinkedHashMap<>(cachedLongIntMap(account, key));
             if (pinned) {
                 map.put(dialogId, pinnedNum > 0 ? pinnedNum : 1);
             } else {
                 map.remove(dialogId);
             }
-            writeLongIntMap(prefs, key, map);
+            writeLongIntMap(account, key, map);
         }
     }
 
@@ -167,28 +224,26 @@ public final class ToolGramLocalLimits {
                     map.put(did, num);
                 }
             }
-            writeLongIntMap(prefs, key, map);
+            writeLongIntMap(account, key, map);
         }
     }
 
     public static boolean isLocalPinned(int account, int folderId, long dialogId) {
         synchronized (LOCK) {
-            LinkedHashMap<Long, Integer> map = readLongIntMap(getPrefs(account), KEY_LOCAL_PINS_PREFIX + folderId);
-            return map.containsKey(dialogId);
+            return cachedLongIntMap(account, KEY_LOCAL_PINS_PREFIX + folderId).containsKey(dialogId);
         }
     }
 
     public static int getLocalPinnedNum(int account, int folderId, long dialogId) {
         synchronized (LOCK) {
-            LinkedHashMap<Long, Integer> map = readLongIntMap(getPrefs(account), KEY_LOCAL_PINS_PREFIX + folderId);
-            Integer val = map.get(dialogId);
+            Integer val = cachedLongIntMap(account, KEY_LOCAL_PINS_PREFIX + folderId).get(dialogId);
             return val != null ? val : 0;
         }
     }
 
     public static LinkedHashMap<Long, Integer> getLocalPinnedMap(int account, int folderId) {
         synchronized (LOCK) {
-            return readLongIntMap(getPrefs(account), KEY_LOCAL_PINS_PREFIX + folderId);
+            return new LinkedHashMap<>(cachedLongIntMap(account, KEY_LOCAL_PINS_PREFIX + folderId));
         }
     }
 
@@ -202,16 +257,15 @@ public final class ToolGramLocalLimits {
             return;
         }
         synchronized (LOCK) {
-            SharedPreferences prefs = getPrefs(account);
-            Set<String> current = prefs.getStringSet(KEY_LOCAL_FOLDERS, null);
-            HashSet<String> copy = current != null ? new HashSet<>(current) : new HashSet<>();
+            HashSet<String> copy = new HashSet<>(cachedFolderSet(account, KEY_LOCAL_FOLDERS));
             String s = String.valueOf(filterId);
             if (isLocal) {
                 copy.add(s);
             } else {
                 copy.remove(s);
             }
-            prefs.edit().putStringSet(KEY_LOCAL_FOLDERS, copy).apply();
+            getPrefs(account).edit().putStringSet(KEY_LOCAL_FOLDERS, copy).apply();
+            cachePut(account, KEY_LOCAL_FOLDERS, copy);
         }
     }
 
@@ -220,8 +274,7 @@ public final class ToolGramLocalLimits {
             return false;
         }
         synchronized (LOCK) {
-            Set<String> current = getPrefs(account).getStringSet(KEY_LOCAL_FOLDERS, null);
-            return current != null && current.contains(String.valueOf(filterId));
+            return cachedFolderSet(account, KEY_LOCAL_FOLDERS).contains(String.valueOf(filterId));
         }
     }
 
@@ -235,6 +288,8 @@ public final class ToolGramLocalLimits {
                     .remove(KEY_LOCAL_FILTER_PINS_PREFIX + filterId)
                     .remove(KEY_LOCAL_FILTER_ALWAYS_PREFIX + filterId)
                     .apply();
+            cacheRemove(account, KEY_LOCAL_FILTER_PINS_PREFIX + filterId);
+            cacheRemove(account, KEY_LOCAL_FILTER_ALWAYS_PREFIX + filterId);
         }
     }
 
@@ -259,7 +314,7 @@ public final class ToolGramLocalLimits {
                     }
                 }
             }
-            writeLongIntMap(prefs, key, map);
+            writeLongIntMap(account, key, map);
         }
     }
 
@@ -268,7 +323,7 @@ public final class ToolGramLocalLimits {
             return new LinkedHashMap<>();
         }
         synchronized (LOCK) {
-            return readLongIntMap(getPrefs(account), KEY_LOCAL_FILTER_PINS_PREFIX + filterId);
+            return new LinkedHashMap<>(cachedLongIntMap(account, KEY_LOCAL_FILTER_PINS_PREFIX + filterId));
         }
     }
 
@@ -277,7 +332,7 @@ public final class ToolGramLocalLimits {
             return;
         }
         synchronized (LOCK) {
-            writeLongList(getPrefs(account), KEY_LOCAL_FILTER_ALWAYS_PREFIX + filterId, alwaysShow);
+            writeLongList(account, KEY_LOCAL_FILTER_ALWAYS_PREFIX + filterId, alwaysShow);
         }
     }
 
@@ -286,7 +341,7 @@ public final class ToolGramLocalLimits {
             return new ArrayList<>();
         }
         synchronized (LOCK) {
-            return readLongList(getPrefs(account), KEY_LOCAL_FILTER_ALWAYS_PREFIX + filterId);
+            return new ArrayList<>(cachedLongList(account, KEY_LOCAL_FILTER_ALWAYS_PREFIX + filterId));
         }
     }
 
@@ -296,13 +351,13 @@ public final class ToolGramLocalLimits {
 
     public static void saveLocalSavedPins(int account, List<Long> orderedDialogIds) {
         synchronized (LOCK) {
-            writeLongList(getPrefs(account), KEY_LOCAL_SAVED_PINS, orderedDialogIds);
+            writeLongList(account, KEY_LOCAL_SAVED_PINS, orderedDialogIds);
         }
     }
 
     public static ArrayList<Long> getLocalSavedPins(int account) {
         synchronized (LOCK) {
-            return readLongList(getPrefs(account), KEY_LOCAL_SAVED_PINS);
+            return new ArrayList<>(cachedLongList(account, KEY_LOCAL_SAVED_PINS));
         }
     }
 
@@ -325,6 +380,13 @@ public final class ToolGramLocalLimits {
     public static void clearAccount(int account) {
         synchronized (LOCK) {
             getPrefs(account).edit().clear().apply();
+            String prefix = cacheKey(account, "");
+            java.util.Iterator<String> it = CACHE.keySet().iterator();
+            while (it.hasNext()) {
+                if (it.next().startsWith(prefix)) {
+                    it.remove();
+                }
+            }
         }
     }
 }

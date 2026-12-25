@@ -6,6 +6,7 @@ import time
 
 from ..compat import ArrayList, find_class, jclass, run_on_ui_thread
 from ..safe import tolerated
+from .. import fsio
 from ..telegram_io import _TLCodec
 
 _MAGIC = b"SMR1"
@@ -152,17 +153,49 @@ class _PluginQueueResume:
             self._rs_timer = t
             t.start()
 
+    def _rs_note_pos(self):
+        with tolerated():
+            mc = self._get_mc()
+            pm = mc.getPlayingMessageObject() if mc is not None else None
+            if pm is None or not bool(pm.isMusic()):
+                return
+            key = self._msg_key(pm)
+            if key is not None:
+                self._rs_write_pos(pm, key)
+
     def _rs_write_pos(self, pm, key):
         pos = {"k": [int(key[0]), int(key[1])], "p": float(pm.audioProgress),
                "ms": int(pm.audioProgressMs), "s": int(pm.audioProgressSec)}
+        with tolerated():
+            mgr = getattr(self, "_mini_rows", None)
+            tk = getattr(mgr, "tint_key", None)
+            tc = getattr(mgr, "tint", None)
+            if tc is not None and isinstance(tk, (tuple, list)) and len(tk) == 2:
+                pos["t"] = int(tc)
+                pos["tk"] = [int(tk[0]), int(tk[1])]
         if pos == self._rs_last_pos:
             return
         self._rs_last_pos = pos
         with tolerated():
-            path = self._rs_path("smq_resume_pos.json")
-            with open(path + ".tmp", "w") as fh:
-                json.dump(pos, fh)
-            os.replace(path + ".tmp", path)
+            self._rs_flush_pos(pos, self._rs_path("smq_resume_pos.json"))
+
+    def _rs_flush_pos(self, pos, path):
+        self._rs_pos_next = (pos, path)
+        if self.__dict__.get("_rs_pos_busy"):
+            return
+        self._rs_pos_busy = True
+
+        def work():
+            try:
+                while True:
+                    job, self._rs_pos_next = self._rs_pos_next, None
+                    if job is None:
+                        break
+                    with tolerated():
+                        fsio.write_json(job[1], job[0])
+            finally:
+                self._rs_pos_busy = False
+        threading.Thread(target=work, daemon=True, name="smq-resume-pos").start()
 
     def _rs_work(self):
         with self._rs_lock:
@@ -198,16 +231,12 @@ class _PluginQueueResume:
         head = json.dumps({"acc": int(pm.currentAccount), "rows": rows, "cur": list(job["key"]),
                            "src": job["origin"], "pu": job.get("pu", 0)}, separators=(",", ":")).encode("utf-8")
         path = self._rs_path("smq_resume.bin")
-        with open(path + ".tmp", "wb") as fh:
+        with fsio.atomic(path) as fh:
             fh.write(_MAGIC)
             fh.write(struct.pack("<I", len(head)))
             fh.write(head)
             for b in blobs:
                 fh.write(b)
-            fh.flush()
-            with tolerated():
-                os.fsync(fh.fileno())
-        os.replace(path + ".tmp", path)
         self._rs_avail = (0.0, False)
         self._rs_meta = {"keys": [(r["i"], r["d"]) for r in rows], "sig": job["sig"], "start": start, "end": end}
 
@@ -231,7 +260,7 @@ class _PluginQueueResume:
             with tolerated():
                 if not self._rs_enabled() or not self._resume_available():
                     return
-                if not bool(self.get_setting("resume_show_bar", True)):
+                if not bool(self.get_setting("resume_show_bar", False)):
                     return
                 mc = self._get_mc()
                 pl = self._get_playlist(mc) if mc is not None else None
@@ -280,10 +309,12 @@ class _PluginQueueResume:
                 if c % 10 == 9:
                     time.sleep(0.005)
         pos = None
-        with tolerated():
-            with open(self._rs_path("smq_resume_pos.json"), "r") as fh:
-                pos = json.load(fh)
+        pos = fsio.read_json(self._rs_path("smq_resume_pos.json"))
         cur = tuple(head.get("cur") or ())
+        with tolerated():
+            pk = tuple(int(x) for x in (pos or {}).get("k") or ())
+            if pk and any(self._msg_key(m) == pk for m in msgs):
+                cur = pk
         info = None
         with tolerated():
             first = next((m for m in msgs if self._msg_key(m) == cur), None)
@@ -440,13 +471,26 @@ class _PluginQueueResume:
             return jint(int(v)) if jint else jclass("java.lang.Integer")(int(v))
         def bf(v):
             return jfloat(float(v)) if jfloat else jclass("java.lang.Float")(float(v))
+        posts = []
         def post(event, *vals):
-            with tolerated():
-                nc.postNotificationName(int(event), jarray(Obj)(list(vals)))
+            posts.append((event, vals))
         post(NC.messagePlayingDidReset, bi(mid), bool(False))
         post(NC.messagePlayingProgressDidChanged, bi(mid), bf(progress))
         post(NC.messagePlayingPlayStateChanged, bi(mid))
         post(NC.moreMusicDidLoad, bi(len(lst)))
+        def fire():
+            # Observers (chat lists, mini player) touch views: deliver on the main thread only.
+            for event, vals in posts:
+                with tolerated():
+                    nc.postNotificationName(int(event), jarray(Obj)(list(vals)))
+        on_main = False
+        with tolerated():
+            L = jclass("android.os.Looper")
+            on_main = L.myLooper() is not None and L.myLooper() == L.getMainLooper()
+        if on_main:
+            fire()
+        else:
+            run_on_ui_thread(fire)
         if len(lst) <= 1 and mid > 0:
             with tolerated():
                 jclass("org.telegram.messenger.MediaDataController").getInstance(acc).loadMusic(

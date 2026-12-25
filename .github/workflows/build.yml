@@ -14,7 +14,7 @@ jobs:
         with:
           submodules: recursive
 
-      # Runner disk is only ~14GB free; the 2-ABI native build needs more.
+      # Runner disk is only ~14GB free; the native + R8 release build needs headroom.
       - name: Free up disk space
         run: |
           df -h / | tail -1
@@ -49,11 +49,11 @@ jobs:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0 build-tools;36.1.0 ndk;27.2.12479018 ndk;29.0.14206865 cmake;3.22.1'
 
       # The repo pins Gradle 9.9.2 through its own wrapper (AGP 9.5.2 needs 9.x).
-      - name: Build afat debug APK
+      - name: Build afat release APK
         run: |
           chmod +x gradlew
-          ./gradlew :TMessagesProj_App:assembleAfatDebug --no-daemon \
-            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+          ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" \
             -Dorg.gradle.workers.max=2 > build.log 2>&1
           rc=$?
           echo "=== gradle exit=$rc ==="
@@ -64,8 +64,8 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ToolGram-afat-debug-apk
-          path: TMessagesProj_App/build/outputs/apk/afat/debug/*.apk
+          name: ToolGram-afat-release-apk
+          path: TMessagesProj_App/build/outputs/apk/afat/release/*.apk
 
       - name: Upload build log (always, for diagnosis)
         if: always()

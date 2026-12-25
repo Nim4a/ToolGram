@@ -1301,16 +1301,27 @@ class _TabInjector:
                 else:
                     reflect.invoke(o, "setCount", jint(0), False)
         with tolerated():
-            vg = reflect.jcls("android.view.ViewGroup")
-            stack = [tab]
-            while stack:
-                v = stack.pop()
-                if vg.isInstance(v):
-                    for i in range(v.getChildCount()):
-                        ch = v.getChildAt(i)
-                        if "ounter" in str(ch.getClass().getSimpleName()):
-                            ch.setVisibility(8)
-                        stack.append(ch)
+            key = reflect.identity_hash(tab)
+            cache = self.__dict__.setdefault("_ctr_views", {})
+            ent = cache.get(key)
+            now = time.monotonic()
+            if ent is None or now - ent[0] > 10.0:  # new counter views can appear, so look again every 10s
+                found = []
+                vg = reflect.jcls("android.view.ViewGroup")
+                stack = [tab]
+                while stack:
+                    v = stack.pop()
+                    if vg.isInstance(v):
+                        for i in range(v.getChildCount()):
+                            ch = v.getChildAt(i)
+                            if "ounter" in str(ch.getClass().getSimpleName()):
+                                found.append(ch)
+                            stack.append(ch)
+                if len(cache) > 8:
+                    cache.clear()
+                ent = cache[key] = (now, found)
+            for ch in ent[1]:
+                ch.setVisibility(8)
         with tolerated():
             tab.invalidate()
     def _suppress_counter_now(self):
@@ -1319,8 +1330,18 @@ class _TabInjector:
         tab = self._orig_tab.get("tab")
         if tab is None:
             return
-        self._suppress_counter(tab)
-        run_on_ui_thread(lambda: self._suppress_counter(tab), 300)
+        now = time.monotonic()
+        if now - self.__dict__.get("_sc_at", 0.0) >= 0.25:
+            self._sc_at = now
+            self._suppress_counter(tab)
+        if not self.__dict__.get("_sc_pending"):
+            def later():
+                self._sc_pending = False
+                self._sc_at = time.monotonic()
+                with tolerated():
+                    self._suppress_counter(tab)
+            self._sc_pending = True
+            run_on_ui_thread(later, 300)
     def _counter_tick(self):
         if not self._counter_watch:
             return

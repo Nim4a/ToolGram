@@ -7,7 +7,7 @@ from .safe import tolerated
 
 
 class _ProgressSheet(_QueueEditor):
-    def show_progress(self, title, on_cancel, on_continue=None, force=False):
+    def show_progress(self, title, on_cancel, on_continue=None, force=False, on_background=None, note=None):
         if not force:
             with tolerated():
                 editor = getattr(self.p, "_editor", None)
@@ -34,6 +34,10 @@ class _ProgressSheet(_QueueEditor):
         root.setBackground(bg)
         root.setPadding(self.dp(20), self.dp(16), self.dp(12), self.dp(12))
         root.addView(self._text(title, 20, self.c_text, bold=True), LP(-1, -2))
+        if note:
+            nt = self._text(str(note), 14, self.c_sub)
+            nt.setPadding(0, self.dp(8), self.dp(8), 0)
+            root.addView(nt, LP(-1, -2))
         line = LinearLayout(act)
         line.setOrientation(0)
         line.setGravity(16)
@@ -53,6 +57,16 @@ class _ProgressSheet(_QueueEditor):
             finally:
                 dlg.dismiss()
         cancel.setOnClickListener(self.Click(_cancel))
+        if on_background is not None:
+            bgb = self._text(strings("in_background"), 16, self.c_accent, bold=True, gravity=17)
+            bgb.setPadding(self.dp(12), self.dp(10), self.dp(8), self.dp(10))
+            def _bg(v):
+                try:
+                    on_background()
+                finally:
+                    dlg.dismiss()
+            bgb.setOnClickListener(self.Click(_bg))
+            row.addView(bgb, LP(-2, -2))
         row.addView(cancel, LP(-2, -2))
         if on_continue is not None:
             cont = self._text(strings("continue"), 16, self.c_accent, bold=True, gravity=17)

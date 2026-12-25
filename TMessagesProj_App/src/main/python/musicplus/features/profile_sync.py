@@ -16,6 +16,8 @@ class _PluginProfileSync:
     _pp_last = None
     _pp_busy = False
     _pp_pull_busy = False
+    _pp_stale = False
+    _pp_init_pending = False
     _pp_pull_t = 0.0
     _pp_quiet = False
     _pp_again = False
@@ -65,17 +67,6 @@ class _PluginProfileSync:
                 pb.setIndeterminateTintList(jclass("android.content.res.ColorStateList").valueOf(ed.c_text))
             pb.setPadding(ed.dp(9), ed.dp(9), ed.dp(9), ed.dp(9))
             host.addView(pb, FLP(-1, -1))
-            with tolerated():
-                tv = jclass("android.widget.TextView")(ed.act)
-                tv.setGravity(17)
-                tv.setTextSize(2, 7.0)
-                tv.setTypeface(None, 1)
-                tv.setTextColor(ed.c_text)
-                tv.setIncludeFontPadding(False)
-                last = ed.__dict__.get("_sync_pct_last")
-                tv.setText("%d%%" % last if last is not None else "")
-                host.addView(tv, FLP(-1, -1))
-                ed._sync_pct_tv = tv
         else:
             host.addView(ed._glyph_icon(("msg_retry", "ic_refresh", "msg_reset"), ed.c_text, pad=8, size=22, bold=True), FLP(-1, -1))
         if label is not None:
@@ -130,22 +121,51 @@ class _PluginProfileSync:
         with tolerated():
             self.set_setting("pp_base_v1", json.dumps([list(k) for k in keys], separators=(",", ":")))
 
-    def _pp_initial_sync(self, attempt=0):
+    def _pp_initial_sync(self):
+        pass
         def go():
             with tolerated():
                 pl = self._pp_pl(True)
-                if attempt == 0 and self._pp_last is None:
+                if self._pp_last is None:
                     base = None
                     with tolerated():
                         raw = self.get_setting("pp_base_v1", "")
                         base = tuple((int(a), int(b)) for a, b in json.loads(raw)) if raw else None
                     if base is not None and pl is not None and self._pp_keys(pl) != base:
                         self._pp_last = base
+                if self.__dict__.get("_pp_seen") is None and pl is not None:
+                    self._pp_seen = self._pp_keys(pl)
+                self._pp_init_pending = True
                 def done():
-                    if self._pp_last is None and attempt < 4:
-                        self._pp_initial_sync(attempt + 1)
+                    self._pp_init_pending = False
+                    self._pp_log("initial sync finished: %s" % ("ok" if not self._pp_needs_load() else "needs tap to load"))
+                    self._pp_refresh_ui()
                 self._pp_pull(True, done)
-        self._post(go, 3000 if attempt == 0 else 6000 * attempt)
+        self._post(go, 3000)
+
+    def _pp_needs_load(self):
+        pass
+        if self._pp_init_pending or self._pp_pull_busy or self._pp_busy:
+            return False
+        return self._pp_last is None or bool(self._pp_stale)
+
+    def _pp_refresh_ui(self):
+        with tolerated():
+            ed = getattr(self, "_editor", None)
+            if ed is not None and ed.lib_state in (("pl", PID), ("home", None), "home"):
+                ed._lib_render()
+
+    def _pp_open_sync(self):
+        pass
+        if not self._pp_needs_load():
+            return
+        self._pp_log("profile playlist opened: loading from Telegram")
+        self._pp_loader_show()
+        def done():
+            if not self._pp_busy and not self.__dict__.get("_pp_timer"):
+                self._pp_loader_hide()
+            self._pp_refresh_ui()
+        self._pp_pull(True, done, 0.0, False, True)
 
     @staticmethod
     def _pp_keys(pl):
@@ -161,14 +181,14 @@ class _PluginProfileSync:
         self._pp_seen = seen_k
         if self._pp_quiet:
             return
-        if prev_k is not None and seen_k == prev_k:
+        if prev_k is None or seen_k == prev_k:
             return
         if self._pp_last is None:
             if self.__dict__.get("_pp_pending") is None and pl["tracks"]:
                 self._pp_log("EDIT while not synced yet (initial pull never succeeded): connecting first, then pushing")
                 self._pp_pending = [dict(t) for t in pl["tracks"]]
                 self._pp_loader_show("Connecting to Telegram…")
-                self._pp_pull(True)
+                self._pp_pull(True, None, 0.0, False, True)
             return
         if self._pp_keys(pl) == self._pp_last:
             return
@@ -233,7 +253,6 @@ class _PluginProfileSync:
                     parts.append("couldn't save %s (%s)" % (nm or strings("n_failed", res["skipped"]), why))
                 if parts:
                     self._profile_notify(" · ".join(parts), bool(res.get("skipped")))
-                self._post(lambda: self._pp_pull(True), 3500)
             else:
                 err = str(res.get("err") or "").upper()
                 n = int(self.__dict__.get("_pp_retries", 0))
@@ -248,9 +267,10 @@ class _PluginProfileSync:
                     self._pp_failed_t = time.monotonic()
                     self._profile_notify(strings("profile_sync_failed", str(res.get("err") or "")[:40]), True)
                     self._pp_discard = True
-                    self._pp_log("rolling local playlist back to Telegram's copy")
-                    self._pp_pull(True)
-                    self._pp_show_log("Profile playlist sync failed: " + str(res.get("err") or "")[:60])
+                    self._pp_stale = True
+                    self._pp_log("push failed: marked stale; opening the playlist reloads Telegram's copy")
+                    self._pp_refresh_ui()
+                    self._pp_log(self._pp_state_line())
             if self._pp_again:
                 self._pp_again = False
                 self._pp_schedule()
@@ -267,10 +287,39 @@ class _PluginProfileSync:
                 by_id = {int(d.id): d for d in remote}
                 stale_ids = set()
                 desired, seen = [], set()
-                for t in tracks:
+                locs = []
+                for idx, t in enumerate(tracks):
+                    if t.get("pd"):
+                        continue
+                    mm = dict.get(self._msg_cache, (int(t["i"]), int(t["d"])))
+                    if mm is None and int(t["d"]) == 7770000001:
+                        mm = self._local_msg(dict(t, lf=t.get("lf") or self._local_path_for(int(t["i"]))))
+                    if mm is not None and self._is_storage_msg(mm):
+                        locs.append((idx, mm))
+                holder, cancelled = None, {"v": False}
+                if locs:
+                    with tolerated():
+                        from ..compat import get_last_fragment
+                        fr = get_last_fragment()
+                        act = fr.getParentActivity() if fr is not None else None
+                        if act is not None:
+                            holder = self._pp_upload_sheet(act, locs, lambda: cancelled.__setitem__("v", True))
+                up = self._pp_upload_local(locs, lambda: stopped() or cancelled["v"], self._pp_loader_text) if locs else {}
+                if holder is not None:
+                    with tolerated():
+                        run_on_ui_thread(lambda: holder["sh"].close() if holder["sh"] is not None else None)
+                if cancelled["v"]:
+                    raise RuntimeError("CANCELLED")
+                for idx, t in enumerate(tracks):
                     doc = by_id.get(int(t["pd"])) if t.get("pd") else None
                     m = None
-                    if doc is None:
+                    if idx in up:
+                        m = up[idx]
+                        if m is None:
+                            res.setdefault("names", []).append(str(t.get("t") or "?"))
+                            continue
+                        doc = m.getDocument()
+                    elif doc is None:
                         m = dict.get(self._msg_cache, (int(t["i"]), int(t["d"])))
                         doc = m.getDocument() if m is not None else None
                     if doc is None or int(doc.id) in seen:
@@ -410,7 +459,7 @@ class _PluginProfileSync:
             run_on_ui_thread(upd)
 
 
-    def _pp_pull(self, force=False, done=None, min_gap=20.0, manual=False):
+    def _pp_pull(self, force=False, done=None, min_gap=20.0, manual=False, opened=False):
         pl = self._pp_pl(True)
         now = time.monotonic()
         if self._pp_pull_busy or self._pp_busy:
@@ -419,6 +468,15 @@ class _PluginProfileSync:
                     done()
             return
         if not force and now - self._pp_pull_t < min_gap:
+            return
+        fl = self.__dict__.get("_pm_flood_until", 0.0) - now
+        if fl > 0:
+            self._pp_log("PULL skipped: Telegram flood wait, %ds left" % fl)
+            if manual or opened:
+                self._profile_notify(strings("telegram_asks_to_wait_n_s", int(fl) + 1), True)
+            if done is not None:
+                with tolerated():
+                    done()
             return
         discard = bool(self.__dict__.pop("_pp_discard", False))
         if discard:
@@ -457,8 +515,24 @@ class _PluginProfileSync:
             run_on_ui_thread(lambda: apply(docs, err, msgs, me if not err else 0))
         def apply(docs, err, msgs, me):
             self._pp_pull_busy = False
+            flood = str(err or "").startswith("FLOOD_WAIT_")
+            if flood:
+
+
+                self._pp_log("PULL postponed: %s" % err)
+                if not self._pp_busy and self.__dict__.get("_pp_pending") is None:
+                    self._pp_loader_hide()
+                if manual or opened:
+                    with tolerated():
+                        self._profile_notify(strings("telegram_asks_to_wait_n_s", int(str(err)[11:]) + 1), True)
+                if done is not None:
+                    with tolerated():
+                        done()
+                return
             if err or docs is None:
                 self._pp_log("PULL failed: %s" % err)
+                self._pp_fail_t = time.monotonic()
+                self._pp_fail_n = self.__dict__.get("_pp_fail_n", 0) + 1
                 if self.__dict__.pop("_pp_pending", None):
                     self._pp_log("dropping the unsynced local edit (Telegram unreachable)")
                     pl2 = self._pp_pl(True)
@@ -470,15 +544,15 @@ class _PluginProfileSync:
                         self._pp_quiet = False
                 if not self._pp_busy:
                     self._pp_loader_hide()
-                if manual:
+                if manual or opened:
                     self._profile_notify("Sync failed: " + str(err)[:60], True)
-                else:
-                    self._pp_show_log("Profile playlist pull failed: " + str(err)[:60])
                 if done is not None:
                     with tolerated():
                         done()
                 return
             self._pp_pull_t = time.monotonic()
+            self._pp_stale = False
+            self._pp_fail_n = 0
             if not discard and self._pp_last is not None and self._pp_keys(self._pp_pl(True)) != self._pp_last:
                 self._pp_log("PULL result dropped: you edited the playlist while it was loading; sending your edit instead")
                 self._pp_schedule()
@@ -524,7 +598,7 @@ class _PluginProfileSync:
                 self._pp_log("VERIFY: pushed %d, Telegram now has %d, missing=%d" % (len(exp), len(msgs), len(miss)))
                 if miss:
                     self._profile_notify("Telegram said OK but didn't keep %d song(s)" % len(miss), True)
-                    self._pp_show_log("Profile sync: Telegram didn't keep the songs", force=True)
+                    self._pp_log(self._pp_state_line())
             self._pp_set_last(keys)
             if manual:
                 self._profile_notify("Synced \u00b7 %d songs" % len(tracks), False)

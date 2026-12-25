@@ -13,7 +13,6 @@ import de.robv.android.xposed.XposedBridge;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
-import org.telegram.messenger.Utilities;
 import org.telegram.ui.ActionBar.BaseFragment;
 
 import java.lang.ref.WeakReference;
@@ -27,8 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * Startup order:
  *  1. ApplicationLoaderImpl.onCreate() calls MusicPlusHost.earlyInit() to disable ART profile saver.
- *  2. Once app initialization finishes, MusicPlusHost.startAsync(context) boots Python on a background
- *     thread, imports `musicplus_bootstrap`, instantiates SmartMusicQueue and calls on_plugin_load().
+ *  2. MusicPlusHost.startAsync(context) boots Python on a dedicated low-priority daemon thread
+ *     (leaving Telegram's Utilities.globalQueue completely unblocked during cold start), imports
+ *     `musicplus_bootstrap`, instantiates SmartMusicQueue and calls on_plugin_load().
  *  3. Registers itself as MusicPlusBridge.Delegate so ChatActivity, ProfileActivity, SettingsActivity
  *     can invoke Music+ menus, player sheet, and native settings directly.
  */
@@ -86,7 +86,10 @@ public final class MusicPlusHost {
             }
         });
 
-        Utilities.globalQueue.postRunnable(() -> initPython(appCtx));
+        Thread initThread = new Thread(() -> initPython(appCtx), "MusicPlusInit");
+        initThread.setDaemon(true);
+        initThread.setPriority(Thread.NORM_PRIORITY - 1);
+        initThread.start();
     }
 
     private static void initPython(Context appCtx) {
@@ -194,6 +197,9 @@ public final class MusicPlusHost {
     }
 
     public static void setSettingValue(String key, Object value) {
+        if ("chat_music_card".equals(key) && value instanceof Boolean) {
+            PyHookBridge.setChatCardEnabled((Boolean) value);
+        }
         PyObject mod = bootstrapModule;
         if (mod != null && ready) {
             try {

@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 
 from ..compat import MethodHook, find_class, get_private_field, jclass, jfloat, run_on_ui_thread
@@ -10,6 +11,7 @@ _PB_RETRY_MS = (0, 250, 800, 2000)
 _TIMEOUTS = (0, 5, 8, 12, 15)
 _CONNECTING_GRACE = 8.0
 _SCAN_LIMIT = 64
+_STALL_MAX_HOPS = 8
 
 
 class _PluginPlaybackFx:
@@ -41,8 +43,15 @@ class _PluginPlaybackFx:
 
     def _pb_ovr_all(self):
         try:
-            d = json.loads(self.get_setting(self._PB_OVR, "") or "{}")
-            return d if isinstance(d, dict) else {}
+            raw = self.get_setting(self._PB_OVR, "") or "{}"
+            c = self.__dict__.get("_pb_ovr_c")
+            if c is not None and c[0] == raw:
+                return dict(c[1])
+            d = json.loads(raw)
+            if not isinstance(d, dict):
+                return {}
+            self._pb_ovr_c = (raw, d)
+            return dict(d)
         except Exception:
             return {}
 
@@ -160,7 +169,7 @@ class _PluginPlaybackFx:
             return False
         if self._is_downloaded(m):
             return True
-        if self._unavailable(m):
+        if self._unavailable(m) or self._offline_active():
             return False
         return self._stream_on() and not self._is_loading(m)
 
@@ -176,7 +185,7 @@ class _PluginPlaybackFx:
         raw = [pl.get(i) for i in range(pl.size())]
         return raw if rev else raw[::-1]
 
-    def _next_ready(self, mc, start_idx, step):
+    def _next_ready(self, mc, start_idx, step, loose=False):
         L = self._logical_queue(mc)
         n = len(L)
         if n < 2 or not 0 <= start_idx < n:
@@ -195,27 +204,65 @@ class _PluginPlaybackFx:
                 return None
             if self._track_ready(L[j]):
                 return L[j]
+            if loose and self._track_tryable(L[j]):
+                return L[j]
         return None
+
+    def _drop_skipped(self, target):
+        """After skipping a track that wouldn't load: stop the download the player started for the queue
+        (never one the user asked for) and find out whether the track is actually gone."""
+        with tolerated():
+            if target is not None and self._msg_key(target) not in self.__dict__.get("_user_dl", ()):
+                if self._is_loading(target):
+                    self._cancel_load(target)
+                    with tolerated():
+                        ed = getattr(self, "_editor", None)
+                        if ed is not None:
+                            ed.dl_cache.pop(self._msg_key(target), None)
+        with tolerated():
+            if target is not None and not self._is_downloaded(target) and self._net_ok():
+                threading.Thread(target=self._verify_deleted, args=(target,), daemon=True).start()
+
+    def _track_tryable(self, m) -> bool:
+        """Worth attempting when nothing downloaded or streamable is left: a music track that isn't known dead."""
+        try:
+            return m is not None and bool(m.isMusic()) and not self._unavailable(m)
+        except Exception:
+            return False
+
+    def _step_for(self, keys, tk):
+        prev = getattr(self, "_sg_prev", None)
+        if prev is None or prev not in keys or tk not in keys:
+            return 1
+        d = keys.index(tk) - keys.index(prev)
+        n = len(keys)
+        if abs(d) == 1:
+            return 1 if d > 0 else -1
+        if n > 2 and abs(d) == n - 1:
+            return 1 if d < 0 else -1
+        return 1 if d >= 0 else -1
 
     def _stall_timeout(self) -> float:
         try:
-            i = int(self.get_setting("stall_timeout_v5", 3))
+            i = int(self.get_setting("stall_timeout_v5", 0))
         except Exception:
-            i = 3
-        return float(_TIMEOUTS[i if 0 <= i < len(_TIMEOUTS) else 3])
+            i = 0
+        return float(_TIMEOUTS[i if 0 <= i < len(_TIMEOUTS) else 0])
 
     def _fx_before_play(self, param):
         mc = self._get_mc()
         self._sg_prev = self._playing_key(mc) if mc is not None else None
 
     def _fx_after_play(self, param):
-        with tolerated():
-            self._rs_note()
         self._pb_burst()
         with tolerated():
             self._stall_arm(param)
-        with tolerated():
-            self._preload_prune()
+        def later():
+            with tolerated():
+                self._rs_note()
+            with tolerated():
+                self._preload_prune()
+        run_on_ui_thread(later, 60)
 
     def _stall_arm(self, param):
         grace = self._stall_timeout()
@@ -228,7 +275,8 @@ class _PluginPlaybackFx:
             return
         if target is None or self._is_downloaded(target) or (not target.isMusic() and not self._unavailable(target)):
             return
-        if getattr(self, "_allow_remote", False):
+        # Music + auto-advance sets _allow_remote too; it is a normal play that must still time out.
+        if getattr(self, "_allow_remote", False) and not getattr(self, "_adv_busy", False):
             return
         mc = self._get_mc()
         L = self._logical_queue(mc)
@@ -236,15 +284,9 @@ class _PluginPlaybackFx:
         keys = [self._msg_key(m) if m is not None else None for m in L]
         if tk not in keys:
             return
-        tidx = keys.index(tk)
-        prev = getattr(self, "_sg_prev", None)
-        if prev is None or prev not in keys:
-            step = 1
-        else:
-            d = tidx - keys.index(prev)
-            if abs(d) != 1:
-                return
-            step = 1 if d > 0 else -1
+        self._stall_begin(tk, target, self._step_for(keys, tk), grace, 0)
+
+    def _stall_begin(self, tk, target, step, grace, hops):
         self._sg_token = int(getattr(self, "_sg_token", 0)) + 1
         tok = self._sg_token
         t0 = time.monotonic()
@@ -252,7 +294,7 @@ class _PluginPlaybackFx:
             xf = getattr(self, "_xf", None)
             if xf is not None:
                 t0 += xf.switch_delay()
-        run_on_ui_thread(lambda: self._stall_tick(tok, tk, target, step, t0, grace, False), 300)
+        run_on_ui_thread(lambda: self._stall_tick(tok, tk, target, step, t0, grace, False, hops), 300)
 
     def _still_loading(self, mc, target) -> bool:
         xf = getattr(self, "_xf", None)
@@ -275,7 +317,7 @@ class _PluginPlaybackFx:
             return int(pl.getCurrentPosition()) <= 0
         return False
 
-    def _stall_tick(self, tok, tk, target, step, t0, grace, warned):
+    def _stall_tick(self, tok, tk, target, step, t0, grace, warned, hops=0):
         if tok != getattr(self, "_sg_token", 0):
             return
         mc = self._get_mc()
@@ -283,20 +325,26 @@ class _PluginPlaybackFx:
             return
         if not self._still_loading(mc, target):
             return
-        if time.monotonic() - t0 < (0.5 if self._net_down() else grace):
-            run_on_ui_thread(lambda: self._stall_tick(tok, tk, target, step, t0, grace, warned), 250)
+        quick = self._net_down() or self._offline_active() or self._unavailable(target)
+        if time.monotonic() - t0 < (0.5 if quick else grace):
+            run_on_ui_thread(lambda: self._stall_tick(tok, tk, target, step, t0, grace, warned, hops), 250)
             return
         L = self._logical_queue(mc)
         keys = [self._msg_key(m) if m is not None else None for m in L]
-        cand = self._next_ready(mc, keys.index(tk), step) if tk in keys else None
-        if cand is None:
+        idx = keys.index(tk) if tk in keys else -1
+        cand = self._next_ready(mc, idx, step) if idx >= 0 else None
+        if cand is None and idx >= 0 and not self._offline_active():
+            cand = self._next_ready(mc, idx, step, loose=True)
+        if cand is None or hops >= _STALL_MAX_HOPS:
             if not warned:
-                self._bulletin(strings("waiting_for_track_to_load"))
-            run_on_ui_thread(lambda: self._stall_tick(tok, tk, target, step, t0, grace, True), 1000)
+                self._bulletin(strings("offline_mode_no_more_downloaded_tracks") if self._offline_active()
+                               else strings("waiting_for_track_to_load"))
+            run_on_ui_thread(lambda: self._stall_tick(tok, tk, target, step, t0, grace, True, hops), 1000)
             return
         title = ""
         with tolerated():
             title = str(target.getMusicTitle())
+        ck = self._msg_key(cand)
         self._sg_busy = True
         try:
             mc.playMessage(cand)
@@ -304,6 +352,10 @@ class _PluginPlaybackFx:
         finally:
             self._sg_busy = False
         self._bulletin(strings("skipped_loading_track", title) if title else strings("skipped_loading_track_plain"))
+        self._drop_skipped(target)
+        with tolerated():
+            if not self._is_downloaded(cand) and self._playing_key(mc) == ck:
+                self._stall_begin(ck, cand, step, self._stall_timeout() or grace, hops + 1)
 
     def _native_next(self):
         mc = self._get_mc()
@@ -438,6 +490,10 @@ class _PluginPlaybackFx:
         if c is not None and now - c[0] < 1.0:
             return c[1]
         down = False
+        with tolerated():
+            if not bool(find_class("org.telegram.messenger.ApplicationLoader").isNetworkOnline()):
+                self._net_cache = (now, True)
+                return True
         try:
             CM = find_class("org.telegram.tgnet.ConnectionsManager")
             acc = int(find_class("org.telegram.messenger.UserConfig").selectedAccount)

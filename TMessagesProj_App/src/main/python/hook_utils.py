@@ -1,28 +1,45 @@
-"""Minimal hook_utils shim for Music+ in ToolGram."""
+"""Minimal hook_utils shim for Music+ in ToolGram, with cached field/class lookup."""
 import traceback
 from java import jclass
 from android_utils import log
+
+_CLASS_CACHE = {}
+_FIELD_CACHE = {}
+_MISSING = object()
 
 
 def find_class(class_name):
     if not isinstance(class_name, str):
         return None
+    cached = _CLASS_CACHE.get(class_name, _MISSING)
+    if cached is not _MISSING:
+        return cached
     try:
-        return jclass(class_name)
+        cls = jclass(class_name)
+        _CLASS_CACHE[class_name] = cls
+        return cls
     except Exception as e:
         log(f"find_class('{class_name}') failed: {e}")
+        _CLASS_CACHE[class_name] = None
         return None
 
 
 def _find_field(obj, field_name):
     cls = obj.getClass()
-    while cls is not None:
+    key = (str(cls.getName()), field_name)
+    cached = _FIELD_CACHE.get(key, _MISSING)
+    if cached is not _MISSING:
+        return cached
+    cur = cls
+    while cur is not None:
         try:
-            f = cls.getDeclaredField(field_name)
+            f = cur.getDeclaredField(field_name)
             f.setAccessible(True)
+            _FIELD_CACHE[key] = f
             return f
         except Exception:
-            cls = cls.getSuperclass()
+            cur = cur.getSuperclass()
+    _FIELD_CACHE[key] = None
     return None
 
 

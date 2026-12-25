@@ -1,5 +1,6 @@
 from .compat import dynamic_proxy, jarray, jclass, jint
 from .helpers import _argb
+from . import perfmon
 from .safe import tolerated
 
 
@@ -20,7 +21,7 @@ def _proxies():
             self.fn = fn
         def onTouch(self, v, event):
             try:
-                return bool(self.fn(v, event))
+                return bool(perfmon.call("touch", self.fn, v, event))
             except Exception:
                 return False
     class Click(dynamic_proxy(OnClick)):
@@ -29,14 +30,19 @@ def _proxies():
             self.fn = fn
         def onClick(self, v):
             with tolerated():
-                self.fn(v)
+                perfmon.call("click", self.fn, v)
     class Run(dynamic_proxy(Runnable)):
         def __init__(self, fn):
             super().__init__()
             self.fn = fn
         def run(self):
             with tolerated():
-                self.fn()
+                perfmon.call("run", self.fn)
+    for cls in (Touch, Click, Run):
+        def init(self, fn, _init=cls.__init__, _kind=cls.__name__):
+            _init(self, fn)
+            perfmon.track(self, _kind + " " + perfmon.label(fn))
+        cls.__init__ = init
     _PROXIES = (Touch, Click, Run)
     return _PROXIES
 
@@ -136,7 +142,7 @@ def _proxy(iface, method, adapt=lambda *a: a, ret=False):
     if c is None:
         def handler(self, *a):
             try:
-                r = self.fn(*adapt(*a))
+                r = perfmon.call(method, self.fn, *adapt(*a))
                 return bool(r) if ret else None
             except Exception:
                 return False if ret else None
@@ -147,6 +153,7 @@ def _proxy(iface, method, adapt=lambda *a: a, ret=False):
             def __init__(self, fn):
                 super().__init__()
                 self.fn = fn
+                perfmon.track(self, method + " " + perfmon.label(fn))
 
             locals()[method] = handler
 

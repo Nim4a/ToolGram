@@ -12,7 +12,8 @@ from .android import (
 )
 from .glass import _attach_sheet_drag
 from .editor import _QueueEditor
-from .safe import tolerated
+from .safe import release_java, tolerated
+from .android import _dismiss_proxy
 
 
 class _ActionSheet(_QueueEditor):
@@ -20,8 +21,18 @@ class _ActionSheet(_QueueEditor):
     _DEL = ("msg_delete",)
     _LABEL_ICONS = (
     ("share as playlist", ("msg_filled_shareout", "msg_shareout", "msg_share")),
+    ("share lyrics", ("msg_shareout", "msg_share")),
+    ("text size", ("msg_photo_text_regular", "msg_photo_text2", "msg_edit")),
+    ("fade on skip", ("msg_blur_linear",)),
+    ("end of queue", ("msg_list", "msg_reorder")),
+    ("open profile", ("msg_openprofile", "msg_user", "msg_contacts")),
+    ("add this track", ("msg_add",)),
+    ("cancel downloading", ("msg_cancel", "msg_close")),
     ("play this track next", ("msg_add",)),
     ("replace the queue", ("menu_browser_refresh", "msg_retry", "msg_repeat")),
+    ("fullscreen", ("mp:expand",)),
+    ("auto-rotate", ("mp:rotate",)),
+    ("animated cover", ("mp:cover",)),
     ("open plugin settings", ("msg_settings", "ic_ab_settings", "msg2_settings")),
     ("open telegram's player", ("msg_music", "ic_player", "msg_openin")),
     ("open music + settings", ("msg_settings", "ic_ab_settings", "msg2_settings")),
@@ -72,6 +83,15 @@ class _ActionSheet(_QueueEditor):
     ("view artist", ("summary_arrow", "msg_profile", "msg_user", "msg_music")),
     ("search for artist", ("msg_usersearch", "msg_search", "ic_ab_search")),
     ("delete playlist", _DEL),
+    ("search in lyrics", ("msg_search", "ic_ab_search", "msg2_search")),
+    ("translate lyrics", ("msg_translate", "msg_language", "msg_translate_filled")),
+    ("center lyrics", ("input_align_center", "msg_align_center", "menu_text_center", "msg_photo_text_regular", "msg_edit")),
+    ("lyrics source", ("msg_link", "msg_media", "msg_list")),
+    ("edit search", ("msg_usersearch", "msg_search", "ic_ab_search")),
+    ("sync adjustment", ("msg_recent", "msg_stories_timer", "msg_clear_recent")),
+    ("keep screen on", ("msg_devices", "msg2_devices", "msg_settings")),
+    ("lyrics in player bar", ("msg_music", "files_music", "ic_player")),
+    ("reset for this track", ("msg_reset", "msg_retry", "menu_browser_refresh", "msg_repeat")),
     )
     _LABEL_STRKEYS = {
     "add_as_friend": "add as friend",
@@ -203,6 +223,25 @@ class _ActionSheet(_QueueEditor):
     "turn_off_timer": "turn off timer",
     "unpin_artist": "unpin artist",
     "view_artist": "view artist",
+    "lyrics_share_lines": "share lyrics",
+    "lyrics_text_size": "text size",
+    "fade_on_skip": "fade on skip",
+    "end_of_queue": "end of queue",
+    "open_profile": "open profile",
+    "add_this_track_to_the_end": "add this track",
+    "cancel_downloading": "cancel downloading",
+    "lyrics_search_in": "search in lyrics",
+    "lyrics_translate": "translate lyrics",
+    "lyrics_center": "center lyrics",
+    "lyrics_source": "lyrics source",
+    "lyrics_search_edit": "edit search",
+    "lyrics_sync": "sync adjustment",
+    "keep_screen_on_in_lyrics": "keep screen on",
+    "lyrics_mini_line": "lyrics in player bar",
+    "lyrics_reset_track": "reset for this track",
+    "fullscreen_bars": "fullscreen",
+    "lyrics_auto_rotate": "auto-rotate",
+    "motion_art": "animated cover",
     }
     _loc_label_cache = None
     def _loc_label_map(self):
@@ -269,16 +308,14 @@ class _ActionSheet(_QueueEditor):
     def _lead_cover(self, m):
         cd = self.dp(48)
         lead, art = self._lib_song_lead(cd, m is not None)
-        glyph = self._glyph_icon(("files_music", "msg_filled_data_music", "msg_music", "msg_media"), -1, pad=12, size=24)
-        lead.addView(glyph, _cls("android.widget.FrameLayout$LayoutParams")(-1, -1))
         if m is not None and art is not None:
             self.lib_covers = []
-            self._lib_cover_now(art, m, glyph, 48)
+            self._lib_cover_now(art, m, None, 48)
         return lead
 
     def show_sheet(self, title, subtitle, options, quick=None, artist_search=None,
     header_action=None, order_toggle=None, artist_view=None, artist_message=None,
-    like_message=None, lead=None):
+    like_message=None, lead=None, live=None):
         if artist_view:
             with tolerated():
                 ed = getattr(self.p, "_editor", None)
@@ -507,124 +544,128 @@ class _ActionSheet(_QueueEditor):
                 lab.setMaxLines(2)
                 lab.setPadding(0, dp(6) if has_ic else 0, 0, 0)
                 chip.addView(lab, LP(-2, -2))
-                chip.setOnClickListener(go(cb))
-                self._press_fx(chip)
+                if not disabled:
+                    chip.setOnClickListener(go(cb))
+                    self._press_fx(chip)
                 lp = LP(0, -1, 1.0)
                 lp.setMargins(dp(4), 0, dp(4), 0)
                 line.addView(chip, lp)
             for _ in range(per - len(grp)):
                 line.addView(View(act), LP(0, 1, 1.0))
             body.addView(line, LP(-1, -2))
-        opts = list(options or [])
-        groups, cur = [], []
-        for o in opts:
-            if o is None:
-                if cur:
-                    groups.append(cur)
-                cur = []
-            else:
-                cur.append(o)
-        if cur:
-            groups.append(cur)
-        any_icon = any((len(o) > 8 and o[8]) or (self._label_names(o[0]) and self._res(*self._label_names(o[0])))
-       for g in groups for o in g)
-        for gi, grp in enumerate(groups):
-            for oi, o in enumerate(grp):
-                nm = self._label_names(o[0])
-                label, sub, destructive, cb = o[:4]
-                value = o[4] if len(o) > 4 else ""
-                getter = o[5] if len(o) > 5 else None
-                long_cb = o[6] if len(o) > 6 else None
-                disabled = len(o) > 7 and bool(o[7])
-                toggle_sw = None
-                first, last = (True, True) if cols > 1 else (oi == 0, oi == len(grp) - 1)
-                item = LL(act)
-                item.setOrientation(0)
-                item.setGravity(16)
-                item.setMinimumHeight(dp(52))
-                item.setPadding(dp(16), dp(8), dp(16), dp(8))
-                item.setBackground(self._group_bg(self.c_item, first, last))
-                lead = o[8](self, dp(40)) if len(o) > 8 and o[8] else None
-                if lead is not None:
-                    item.addView(lead, LP(dp(40), dp(40)))
-                elif any_icon:
-                    tint = red if destructive else self.c_sub
-                    rid = self._res(*nm) if nm else 0
-                    if rid:
-                        item.addView(self._glyph_icon(nm, tint, pad=0), LP(dp(24), dp(24)))
-                    elif (str(o[0])).lower().startswith("lock queue"):
-                        try:
-                            lock_iv = jclass("android.widget.ImageView")(act)
-                            lock_iv.setImageResource(int(jclass("android.R$drawable").ic_lock_lock))
-                            lock_iv.setColorFilter(tint)
-                            item.addView(lock_iv, LP(dp(24), dp(24)))
-                        except Exception:
-                            item.addView(View(act), LP(dp(24), dp(24)))
-                    else:
-                        item.addView(View(act), LP(dp(24), dp(24)))
-                col = LL(act)
-                col.setOrientation(1)
-                if any_icon:
-                    col.setPadding(dp(16), 0, 0, 0)
-                col.addView(self._text(label, 16, red if destructive else self.c_text), LP(-1, -2))
-                if sub:
-                    col.addView(self._text(sub, 13, self.c_sub), LP(-1, -2))
-                item.addView(col, LP(0, -2, 1.0))
-                if str(value).lower() in ("radio_on", "radio_off"):
-                    with tolerated():
-                        rb = jclass("android.widget.RadioButton")(act)
-                        chk = str(value).lower() == "radio_on"
-                        rb.setChecked(chk)
-                        rb.setClickable(False)
-                        rb.setFocusable(False)
-                        rb.setFocusableInTouchMode(False)
-                        rb.setButtonTintList(jclass("android.content.res.ColorStateList").valueOf(
-                       self.c_accent if chk else self.c_sub))
-                        item.addView(rb, LP(-2, -2))
-                elif str(value).lower() in ("on", "off"):
-                    with tolerated():
-                        sw = jclass("android.widget.Switch")(act)
-                        sw.setChecked(str(value).lower() == "on")
-                        sw.setClickable(False)
-                        sw.setFocusable(False)
-                        sw.setFocusableInTouchMode(False)
-                        item.addView(sw, LP(-2, -2))
-                        toggle_sw = sw
-                elif value:
-                    vt = self._text(value, 14, self.c_accent, bold=True, gravity=21)
-                    vt.setPadding(dp(12), 0, 0, 0)
-                    item.addView(vt, LP(-2, -2))
-                if disabled:
-                    item.setAlpha(0.42)
-                elif toggle_sw is not None:
-                    item.setOnClickListener(self._toggle_click(cb, toggle_sw, getter))
+        def fill(rows):
+            opts = list(rows or [])
+            groups, cur = [], []
+            for o in opts:
+                if o is None:
+                    if cur:
+                        groups.append(cur)
+                    cur = []
                 else:
-                    item.setOnClickListener(go(cb))
-                if long_cb is not None:
-                    def _held(v, f=long_cb):
-                        dlg.dismiss()
-                        self.handler.postDelayed(self.Run(f), 80)
-                        return True
-                    item.setOnLongClickListener(_viewlong_proxy()(_held))
-                if not disabled:
-                    self._press_fx(item)
-                if cols > 1:
-                    if oi % cols == 0:
-                        line = LL(act)
-                        line.setOrientation(0)
-                        llp = LP(-1, -2)
-                        llp.setMargins(dp(10), dp(10) if (oi == 0 and (gi > 0 or chips)) else dp(4), dp(10), 0)
-                        body.addView(line, llp)
-                    clp = LP(0, -1, 1.0)
-                    clp.setMargins(dp(2), 0, dp(2), 0)
-                    line.addView(item, clp)
-                    if oi == len(grp) - 1 and oi % cols == 0:
-                        line.addView(View(act), LP(0, 1, 1.0))
-                    continue
-                lp = LP(-1, -2)
-                lp.setMargins(dp(12), dp(10) if (first and (gi > 0 or chips)) else dp(2) if not first else 0,
-             dp(12), 0)
-                body.addView(item, lp)
+                    cur.append(o)
+            if cur:
+                groups.append(cur)
+            any_icon = any((len(o) > 8 and o[8]) or (self._label_names(o[0]) and self._res(*self._label_names(o[0])))
+           for g in groups for o in g)
+            for gi, grp in enumerate(groups):
+                for oi, o in enumerate(grp):
+                    nm = self._label_names(o[0])
+                    label, sub, destructive, cb = o[:4]
+                    value = o[4] if len(o) > 4 else ""
+                    getter = o[5] if len(o) > 5 else None
+                    long_cb = o[6] if len(o) > 6 else None
+                    disabled = len(o) > 7 and bool(o[7])
+                    toggle_sw = None
+                    first, last = (True, True) if cols > 1 else (oi == 0, oi == len(grp) - 1)
+                    item = LL(act)
+                    item.setOrientation(0)
+                    item.setGravity(16)
+                    item.setMinimumHeight(dp(52))
+                    item.setPadding(dp(16), dp(8), dp(16), dp(8))
+                    item.setBackground(self._group_bg(self.c_item, first, last))
+                    lead = o[8](self, dp(40)) if len(o) > 8 and o[8] else None
+                    if lead is not None:
+                        size = dp(o[9]) if len(o) > 9 else dp(40)
+                        item.addView(lead, LP(size, size))
+                    elif any_icon:
+                        tint = red if destructive else self.c_sub
+                        rid = self._res(*nm) if nm else 0
+                        if rid:
+                            item.addView(self._glyph_icon(nm, tint, pad=0), LP(dp(24), dp(24)))
+                        elif (str(o[0])).lower().startswith("lock queue"):
+                            try:
+                                lock_iv = jclass("android.widget.ImageView")(act)
+                                lock_iv.setImageResource(int(jclass("android.R$drawable").ic_lock_lock))
+                                lock_iv.setColorFilter(tint)
+                                item.addView(lock_iv, LP(dp(24), dp(24)))
+                            except Exception:
+                                item.addView(View(act), LP(dp(24), dp(24)))
+                        else:
+                            item.addView(View(act), LP(dp(24), dp(24)))
+                    col = LL(act)
+                    col.setOrientation(1)
+                    if any_icon:
+                        col.setPadding(dp(16), 0, 0, 0)
+                    col.addView(self._text(label, 16, red if destructive else self.c_text), LP(-1, -2))
+                    if sub:
+                        col.addView(self._text(sub, 13, self.c_sub), LP(-1, -2))
+                    item.addView(col, LP(0, -2, 1.0))
+                    if str(value).lower() in ("radio_on", "radio_off"):
+                        with tolerated():
+                            rb = jclass("android.widget.RadioButton")(act)
+                            chk = str(value).lower() == "radio_on"
+                            rb.setChecked(chk)
+                            rb.setClickable(False)
+                            rb.setFocusable(False)
+                            rb.setFocusableInTouchMode(False)
+                            rb.setButtonTintList(jclass("android.content.res.ColorStateList").valueOf(
+                           self.c_accent if chk else self.c_sub))
+                            item.addView(rb, LP(-2, -2))
+                    elif str(value).lower() in ("on", "off"):
+                        with tolerated():
+                            sw = jclass("android.widget.Switch")(act)
+                            sw.setChecked(str(value).lower() == "on")
+                            sw.setClickable(False)
+                            sw.setFocusable(False)
+                            sw.setFocusableInTouchMode(False)
+                            item.addView(sw, LP(-2, -2))
+                            toggle_sw = sw
+                    elif value:
+                        vt = self._text(value, 14, self.c_accent, bold=True, gravity=21)
+                        vt.setPadding(dp(12), 0, 0, 0)
+                        item.addView(vt, LP(-2, -2))
+                    if disabled:
+                        item.setAlpha(0.42)
+                    elif toggle_sw is not None:
+                        item.setOnClickListener(self._toggle_click(cb, toggle_sw, getter))
+                    else:
+                        item.setOnClickListener(go(cb))
+                    if long_cb is not None:
+                        def _held(v, f=long_cb):
+                            dlg.dismiss()
+                            self.handler.postDelayed(self.Run(f), 80)
+                            return True
+                        item.setOnLongClickListener(_viewlong_proxy()(_held))
+                    if not disabled:
+                        self._press_fx(item)
+                    if cols > 1:
+                        if oi % cols == 0:
+                            line = LL(act)
+                            line.setOrientation(0)
+                            llp = LP(-1, -2)
+                            llp.setMargins(dp(10), dp(10) if (oi == 0 and (gi > 0 or chips)) else dp(4), dp(10), 0)
+                            body.addView(line, llp)
+                        clp = LP(0, -1, 1.0)
+                        clp.setMargins(dp(2), 0, dp(2), 0)
+                        line.addView(item, clp)
+                        if oi == len(grp) - 1 and oi % cols == 0:
+                            line.addView(View(act), LP(0, 1, 1.0))
+                        continue
+                    lp = LP(-1, -2)
+                    lp.setMargins(dp(12), dp(10) if (first and (gi > 0 or chips)) else dp(2) if not first else 0,
+                 dp(12), 0)
+                    body.addView(item, lp)
+        fill(options)
         def fit_height():
             MS = jclass("android.view.View$MeasureSpec")
             fr = _cls("android.graphics.Rect")()
@@ -668,11 +709,25 @@ class _ActionSheet(_QueueEditor):
         _attach_sheet_drag(
        self, dlg, lambda: [sv], lambda: 0, lambda: True,
        lambda: float(root.getTranslationY()) > 0.5, lambda: None, sd_move, sd_end)
+        def release():
+            self.handler.postDelayed(self.Run(lambda: release_java(self, keep=("p", "act", "handler"))), 3000)
+        with tolerated():
+            dlg.setOnDismissListener(_dismiss_proxy()(lambda *_: release()))
         dlg.show()
         with tolerated():
             win = dlg.getWindow()
             win.setLayout(wpx or -1, win_h)
             win.setGravity(80)
+        if live is not None:
+            def refill(rows):
+                body.removeAllViews()
+                fill(rows)
+                if wpx and win is not None:
+                    with tolerated():
+                        root.removeView(sv)
+                        root.addView(sv, LP(-1, -2))
+                        win.setLayout(wpx, fit_height())
+            live(refill, dlg)
 
 
 def _jc(name):
@@ -683,21 +738,7 @@ def _jc(name):
     return jclass(name)
 
 
-_DELEGATE_CLS = None
-
-
-def _request_delegate(fn):
-    global _DELEGATE_CLS
-    if _DELEGATE_CLS is None:
-        RD = jclass("org.telegram.tgnet.RequestDelegate")
-        class Delegate(dynamic_proxy(RD)):
-            def __init__(self, f):
-                super().__init__()
-                self.f = f
-            def run(self, response, error):
-                self.f(response, error)
-        _DELEGATE_CLS = Delegate
-    return _DELEGATE_CLS(fn)
+from .tgnet import request_delegate as _request_delegate  # noqa: E402  (kept for existing importers)
 
 
 class _PlaybackSheet(_ActionSheet):
@@ -1057,7 +1098,7 @@ class _PlaybackSheet(_ActionSheet):
         if getattr(p, "_eq", None) is not None:
             from .eq_sheet import eq_summary
             rows.append((strings("equalizer"), strings("shape_bass_treble_and_tone"),
-          ("msg_download_settings", "msg_equalizer", "equalizer", "msg_filter", "msg_customize"),
+          ("mp_eq_bars",),
           {"value_fn": lambda: eq_summary(p), "tap": self._eq_open}))
         rows.append((strings("offline_mode"), strings("skip_tracks_that_arent_downloaded"), ("menu_download_off_24", "msg_download"),
        {"value_fn": lambda: self._offline_label(), "tap": self._offline_menu}))

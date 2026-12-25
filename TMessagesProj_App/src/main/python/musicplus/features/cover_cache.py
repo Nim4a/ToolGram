@@ -19,15 +19,18 @@ class _PluginCoverCache:
 
     def _info_cover(self, mc, pm):
         info = self._read(mc, "getAudioInfo") if mc is not None else None
-        if info is None or pm is None:
-            return None
+        if info is None or pm is None or not self._is_downloaded(pm):
+            return None  # without the file, the player's info still belongs to an earlier song
         try:
             t_info = str(info.getTitle() or "").strip().lower()
             t_pm = str(pm.getMusicTitle() or "").strip().lower()
+            a_info = str(info.getArtist() or "").strip().lower()
+            a_pm = str(pm.getMusicAuthor() or "").strip().lower()
+            gap = abs(int(info.getDuration()) / 1000.0 - float(pm.getDuration()))
             if t_info and t_pm:
-                if t_info != t_pm:
-                    return None
-            elif abs(int(info.getDuration()) / 1000.0 - float(pm.getDuration())) > 1.5:
+                if t_info != t_pm or (a_info and a_pm and a_info != a_pm) or gap > 3.0:
+                    return None  # the previous song's info is still loaded: same title, other artist or length
+            elif gap > 1.5:
                 return None
         except Exception:
             return None

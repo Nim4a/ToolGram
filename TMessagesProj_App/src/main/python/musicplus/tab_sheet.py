@@ -243,7 +243,7 @@ def _build(plugin, fr, act):
     sh.show()
 
 
-def ask_restart(plugin, updated_to=None):
+def ask_restart(plugin, updated_to=None, texts=None):
     try:
         fr = get_last_fragment()
         act = fr.getParentActivity() if fr is not None else None
@@ -251,14 +251,18 @@ def ask_restart(plugin, updated_to=None):
             return
         builder = jclass("org.telegram.ui.ActionBar.AlertDialog$Builder")(act)
         click = _proxy("org.telegram.ui.ActionBar.AlertDialog$OnButtonClickListener", "onClick")
-        if updated_to:
-            builder.setTitle(strings("update_restart_title"))
-            builder.setMessage(strings("update_restart_msg", updated_to))
+        if texts:
+            t_title, t_msg, t_now, t_later = texts
+        elif updated_to:
+            t_title, t_msg = strings("update_restart_title"), strings("update_restart_msg", updated_to)
+            t_now, t_later = strings("tab_restart_now"), strings("tab_restart_later")
         else:
-            builder.setTitle(strings("tab_restart_title"))
-            builder.setMessage(strings("tab_restart_msg"))
-        builder.setPositiveButton(strings("tab_restart_now"), click(lambda d, w: restart_app(act)))
-        builder.setNegativeButton(strings("tab_restart_later"), click(lambda d, w: None))
+            t_title, t_msg = strings("tab_restart_title"), strings("tab_restart_msg")
+            t_now, t_later = strings("tab_restart_now"), strings("tab_restart_later")
+        builder.setTitle(t_title)
+        builder.setMessage(t_msg)
+        builder.setPositiveButton(t_now, click(lambda d, w: restart_app(act)))
+        builder.setNegativeButton(t_later, click(lambda d, w: None))
         builder.create().show()
     except Exception:
         with tolerated():

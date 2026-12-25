@@ -138,7 +138,7 @@ class _QueueEditorLibraryViews:
         return True
 
     def _lib_track_row(self, m, t, cb, more_cb, first, last,
-    selection_key=None, reorder_pid=None, reorder_index=None, selectable=True):
+    selection_key=None, reorder_pid=None, reorder_index=None, selectable=True, count=None):
         gone = m is None
         status = "gone"
         if gone:
@@ -155,11 +155,23 @@ class _QueueEditorLibraryViews:
           status, strings("unavailable_deleted_or_too_old_to"))
         else:
             author = self._author_of(m)
+        fit_head = fit_tail = None
+        if count is not None:
+            # top tracks: "Artist \u2022 N plays \u2022 1h 5m"; a long artist name is cut, never the counts
+            n_plays, ms = count if isinstance(count, tuple) else (count, 0)
+            tail = strings("n_plays_short", int(n_plays))
+            if ms:
+                from .stats_view import _dur
+                tail += " \u2022 " + _dur(ms)
+            fit_head, fit_tail = author, tail
+            author = ((author + " \u2022 ") if author else "") + tail
         base = self._track_row_base(
        m, first, last, title, author,
        author_color=(self.c_accent if status == "failed" else self.c_sub) if gone else self.c_accent,
        )
         row, lead, art, scrim = (base[k] for k in ("row", "lead", "art", "scrim"))
+        if fit_tail:
+            self._fit_author_tail(base["author"], fit_head, fit_tail)
         play_iv = play_pp = None
         if not gone:
             play_iv, play_pp = self._track_play_icon(lead, m)
@@ -174,6 +186,7 @@ class _QueueEditorLibraryViews:
             ov = self._track_overlays(lead, pad=8, size=20)
             check = ov["check"]
             dl = {"badge": ov["badge"], "arrow": ov["arrow"], "spin": ov["spin"],
+          "warn": ov["warn"], "bg": ov["bg"],
           "state": -1, "m": m, "row": row, "info": base["info"], "lead": lead}
             self._apply_dl(dl, self._dl_state(m))
             self._lib_dim_offline(dl)
@@ -219,13 +232,42 @@ class _QueueEditorLibraryViews:
         def click_row(v):
             if selectable and key is not None and self.lib_sel_mode:
                 self._lib_toggle_selection(key)
+            elif not gone and self.p._unavailable(m):
+                self.p._unavail_track_dialog(t or self.p._lib_track(m), m, reorder_pid, after=self._lib_render)
             elif not gone and self._lib_pause_if_playing(m):
                 return
             else:
                 cb()
         row.setOnClickListener(self.Click(click_row))
+        if not gone:
+            with tolerated():
+                self._swipe_attach(row, m, "lib", menu_cb=more_cb,
+                                   sel_cb=(lambda k=key: self._lib_begin_selection(k)) if selectable and key is not None else None,
+                                   play_cb=lambda: click_row(None))
         self._lib_add_row(row, first)
         return key
+
+    def _fit_author_tail(self, tv, head, tail):
+        """Subtitle = ellipsized `head` + ` \u2022 ` + `tail`, where the tail always stays fully visible."""
+        from ..android import _layoutchg_proxy
+        st = {"w": 0}
+        sep = " \u2022 " if head else ""
+        def fit():
+            with tolerated():
+                w = int(tv.getWidth()) - int(tv.getPaddingLeft()) - int(tv.getPaddingRight())
+                if w <= 0 or w == st["w"]:
+                    return
+                st["w"] = w
+                paint = tv.getPaint()
+                tail_s = sep + tail
+                room = float(w) - float(paint.measureText(tail_s))
+                text = head + tail_s
+                if head and float(paint.measureText(head)) > room:
+                    cut = _cls("android.text.TextUtils").ellipsize(
+                        head, paint, float(max(room, 0.0)), jclass("android.text.TextUtils$TruncateAt").END)
+                    text = str(cut) + tail_s
+                tv.setText(text)
+        tv.addOnLayoutChangeListener(_layoutchg_proxy()(fit))
 
     def _lib_pause_if_playing(self, m):
         try:
@@ -334,6 +376,11 @@ class _QueueEditorLibraryViews:
         selected = set(self.lib_selected)
         if not selected:
             return [], [], None
+        if context and context[0] == "local":
+            f = self.p._local_folder(context[1])
+            tracks = [t for t in (self.p._local_tracks(f) if f else []) if self._lib_key(track=t) in selected]
+            messages = [m for m in (self.p._local_msg(t) for t in tracks) if m is not None]
+            return tracks, messages, None
         if context and context[0] == "pl":
             pl = self.p._lib_pl(context[1])
             if pl is None:
@@ -359,6 +406,9 @@ class _QueueEditorLibraryViews:
         sc = self._lib_scope(tuple(context)) if context and context[0] in ("chat", "artist") else None
         if sc is not None:
             return {self._lib_key(m) for m in sc["shown"] if m is not None}
+        if context and context[0] == "local":
+            f = self.p._local_folder(context[1])
+            return {(int(t["i"]), int(t["d"])) for t in (self.p._local_tracks(f) if f else [])}
         if context and context[0] == "pl":
             pl = self.p._lib_pl(context[1])
             return {self._lib_key(track=t) for t in (pl["tracks"] if pl else [])}
@@ -375,10 +425,18 @@ class _QueueEditorLibraryViews:
     def _lib_selection_menu(self):
         context = self.lib_sel_context
         selected_count = len(self.lib_selected)
+        if selected_count == 1:
+            tracks, messages, pl = self._lib_selected_rows()
+            if len(tracks) == 1 and len(messages) == 1:
+                is_pl = bool(context and context[0] == "pl" and pl)
+                self._lib_track_menu(messages[0], tracks[0] if is_pl else None,
+                                     pl["id"] if is_pl else None, selectable=False)
+                return
         title = strings("n_selected", selected_count) if selected_count else strings("select_tracks")
         all_keys = self._lib_all_track_keys()
         all_selected = bool(all_keys) and self.lib_selected >= all_keys
-        hero = [(strings("play_next"), self._lib_play_selected_next, False),
+        hero = [(strings("play"), self._lib_play_selected, False),
+       (strings("play_next"), self._lib_play_selected_next, False),
        (strings("add_to"), self._lib_add_selected_to, False, ("msg_add",))]
         if context and context[0] == "pl":
             hero.append((strings("remove"), self._lib_remove_selected_tracks, True))
@@ -404,6 +462,24 @@ class _QueueEditorLibraryViews:
 
     def _lib_exit_selection(self):
         self._lib_reset_selection(self.lib_sel_context)
+
+    def _lib_play_selected(self):
+        tracks, messages, pl = self._lib_selected_rows()
+        if not tracks:
+            self.p._bulletin(strings("select_at_least_one_track"), error=True)
+            return
+        context = self.lib_sel_context
+        if context and context[0] == "pl" and pl:
+            self.p._lib_play(self.act, tracks, "play", name=pl["name"], source_key=("playlist", pl["id"]))
+        else:
+            name = strings("selection")
+            with tolerated():
+                chat = next((c for c in self.p._lib_data()["chats"]
+              if (int(c["d"]), int(c["t"])) == tuple(context[1])), None)
+                if chat:
+                    name = chat["n"]
+            self.p._lib_play_msgs(messages, "play", name=name)
+        self._lib_reset_selection(context)
 
     def _lib_play_selected_next(self):
         tracks, messages, pl = self._lib_selected_rows()
@@ -519,7 +595,7 @@ class _QueueEditorLibraryViews:
         return found
 
     def _lib_playlist_card(self, title, subtitle, callback, grid_row, playlist=None,
-    cover_messages=None):
+    cover_messages=None, icon_names=None, reorder=None, long_cb=None):
         LL = jclass("android.widget.LinearLayout")
         FL = _cls("android.widget.FrameLayout")
         FLP = _cls("android.widget.FrameLayout$LayoutParams")
@@ -529,7 +605,7 @@ class _QueueEditorLibraryViews:
         card.setGravity(1)
         card.setPadding(self.dp(4), self.dp(10), self.dp(4), self.dp(8))
         cover_size = self._lib_grid_size()
-        icon = self._lib_pl_icon(playlist) if playlist else None
+        icon = icon_names or (self._lib_pl_icon(playlist) if playlist else None)
         def build():
             if icon:
                 return self._lib_tile_b(None, cover_size, None, None, icon)
@@ -582,6 +658,10 @@ class _QueueEditorLibraryViews:
         if playlist is not None:
             self._lib_bind_grid_drag(card, "playlists", playlist["id"],
           lambda pid=playlist["id"]: self._lib_playlist_menu(pid))
+        elif reorder is not None:
+            self._lib_bind_grid_drag(card, reorder[0], reorder[1], long_cb)
+        elif long_cb is not None:
+            self._lib_hold_bind(card, long_cb)
         lp = self.LP(0, -2, 1.0)
         lp.setMargins(self.dp(3), self.dp(3), self.dp(3), self.dp(3))
         grid_row.addView(card, lp)
@@ -589,14 +669,14 @@ class _QueueEditorLibraryViews:
 
     def _lib_cols(self):
         try:
-            wide = 2 if _wide_px(self.act, 600) else 0
+            wide = 2 if self._content_w() > self.dp(560) else 0
             return max(2, min(5 + wide, 2 + wide + int(self.p.get_setting("lib_grid_columns", 2))))
         except Exception:
             return 4
 
     def _lib_grid_size(self):
         try:
-            w = _wide_px(self.act, 840) or int(self.act.getResources().getDisplayMetrics().widthPixels)
+            w = self._content_w()
             return max(self.dp(42), min(self.dp(120), int((w - self.dp(96)) / float(self._lib_cols()))))
         except Exception:
             return self.dp(58)
@@ -752,7 +832,7 @@ class _QueueEditorLibraryViews:
             view.setOnTouchListener(self.Touch(touch))
 
     def _lib_round_card(self, grid_row, make_photo, title, sub, callback, label,
-    reorder_type=None, reorder_id=None, long_cb=None, menu_cb=None):
+    reorder_type=None, reorder_id=None, long_cb=None, menu_cb=None, two_line=False):
         LL = jclass("android.widget.LinearLayout")
         size = self._lib_grid_size()
         fs = {2: 15, 3: 14, 4: 12}.get(self._lib_cols(), 11)
@@ -761,7 +841,10 @@ class _QueueEditorLibraryViews:
         card.setGravity(1)
         card.setPadding(self.dp(4), self.dp(10), self.dp(4), self.dp(8))
         card.addView(make_photo(size), self.LP(size, size))
-        name = self._text(title, fs, self.c_text, bold=True, single=True, gravity=17)
+        name = self._text(title, fs, self.c_text, bold=True, single=not two_line, gravity=17)
+        if two_line:
+            name.setMaxLines(2)
+            name.setEllipsize(jclass("android.text.TextUtils$TruncateAt").END)
         name.setPadding(0, self.dp(8), 0, 0)
         card.addView(name, self.LP(-1, -2))
         if sub:
@@ -804,6 +887,30 @@ class _QueueEditorLibraryViews:
        self._lib_sort_playlists,
        desc=bool((self.p._lib_data().get("pl_sort") or [None, True])[1]),
        current=lambda: (self.p._lib_data().get("pl_sort") or [None])[0])
+
+    def _lib_chat_sort_menu(self):
+        d = self.p._lib_data()
+        self._lib_sort_sheet(
+       strings("sort_chats"), strings("n_found", len(d.get("chats", []))),
+       [("listened", strings("most_listened"), strings("most_listened_sub")),
+       ("name", strings("artist_name"), strings("alphabetical"))],
+       self._lib_sort_chats, desc=bool((d.get("chat_sort") or [None, True])[1]),
+       current=lambda: (d.get("chat_sort") or [None])[0])
+
+    def _lib_sort_chats(self, mode, desc=True):
+        d = self.p._lib_data()
+        chats = d.get("chats", [])
+        plays = self.p._st_all_plays()[1]
+        keys = {"listened": lambda c: plays.get(int(c.get("d", 0)), 0),
+                "name": lambda c: str(c.get("n") or "").casefold()}
+        if mode not in keys:
+            return
+        snap = (list(chats), d.get("last"), d.get("chat_sort"))
+        chats.sort(key=keys[mode], reverse=bool(desc))
+        d["chat_sort"] = [mode, bool(desc)]
+        self.p._lib_save()
+        self._lib_render()
+        self._lib_undo_list("chats", snap, strings("list_sorted"), strings("sort_undone"))
 
     def _lib_sort_playlists(self, mode, desc=True):
         playlists = self.p._lib_data().get("playlists", [])
@@ -1007,8 +1114,11 @@ class _QueueEditorLibraryViews:
             pins = self._lib_pinned_artists()
             by = {a["k"]: a for a in ad["list"]}
             ps = [by[k] for k in pins if k in by]
+            ap = self.p._st_all_plays()[0]
             ps.sort(key=lambda a: a["n"].casefold(), reverse=mode == "name" and bool(desc))
-            if mode != "name":
+            if mode == "listened":
+                ps.sort(key=lambda a: ap.get(a["n"].casefold(), 0), reverse=bool(desc))
+            elif mode != "name":
                 ps.sort(key=lambda a: a["c"], reverse=bool(desc))
             self.p.set_setting("pinned_artists", json.dumps([a["k"] for a in ps] + [k for k in pins if k not in by]))
             self.p._lib_save()
@@ -1026,6 +1136,7 @@ class _QueueEditorLibraryViews:
             self._start_undo(snap, strings("list_sorted"), restore, strings("sort_undone"))
         self._lib_sort_sheet(strings("sort_artists"), strings("n_found", len(ad['list'])),
        [("count", strings("track_count"), strings("number_of_tracks")),
+       ("listened", strings("most_listened"), strings("most_listened_sub")),
        ("name", strings("artist_name"), strings("alphabetical"))],
        apply, desc=ad.get("desc", True), current=lambda: ad.get("sort") or "count")
 
@@ -1034,10 +1145,17 @@ class _QueueEditorLibraryViews:
         mn = self._lib_artist_min()
         excluded = self._lib_excluded_artists()
         pinned = self._lib_pinned_artists()
-        entries = [a for a in ad["list"]
+        lc = self.p._local_artist_counts()
+        def with_local(a):
+            k = str(a.get("k", "")).casefold()
+            return dict(a, c=int(a.get("c", 0)) + lc[k][1]) if k in lc and not a.get("loc") else a
+        entries = [a for a in map(with_local, ad["list"])
        if (a["c"] >= mn or a["k"] in pinned) and str(a.get("k", "")).casefold() not in excluded]
         entries.sort(key=lambda a: a["n"].casefold(), reverse=ad.get("sort") == "name" and bool(ad.get("desc")))
-        if ad.get("sort") != "name":
+        if ad.get("sort") == "listened":
+            ap = self.p._st_all_plays()[0]
+            entries.sort(key=lambda a: ap.get(a["n"].casefold(), 0), reverse=bool(ad.get("desc", True)))
+        elif ad.get("sort") != "name":
             entries.sort(key=lambda a: a["c"], reverse=bool(ad.get("desc", True)))
         entries.sort(key=lambda a: a["k"] not in pinned)
         page = self.ARTIST_PAGE * self._lib_cols() if self._lib_view("artists") == "grid" else 20
@@ -1067,9 +1185,9 @@ class _QueueEditorLibraryViews:
         if getattr(self.p, "_artist_dirty", False) or (not ad.get("scanned") and self.p._lib_data()["chats"]):
             self._lib_artist_auto()
         if not entries:
-            self._lib_hint(strings("add_your_favorite_chats_to_library")
+            self._lib_empty_state(strings("add_your_favorite_chats_to_library")
           if not ad.get("scanned") else
-          strings("no_artists_with_n_tracks_lower", mn))
+          strings("no_artists_with_n_tracks_lower", mn), 128)
             return
         rest = len(others) - room
         if rest > 0:
@@ -1078,9 +1196,8 @@ class _QueueEditorLibraryViews:
                 old_y = int(self.lib_sv.getScrollY())
                 self._lib_render()
                 self.handler.postDelayed(self.Run(lambda: self.lib_sv.scrollTo(0, old_y)), 50)
-            self._lib_row(strings("load_more_artists"), strings("n_remaining", rest), more, True, True,
-          glyph=("msg_add",), description=strings("load_more_artists"), top_margin_dp=8)
-        self._lib_hint(strings("search_and_pin_your_favorite_artists"))
+            self._lib_tail_row(strings("load_more_artists") + " · " + strings("n_remaining", rest), more,
+                               glyph=("msg_add",))
         self._lib_artist_images(shown)
 
     def _lib_artist_photo(self, a, size, views=None):
@@ -1274,6 +1391,8 @@ class _QueueEditorLibraryViews:
         groups.sort(key=lambda g: -len(g))
         extra = [m for m in (self.p.__dict__.get("_artist_extra_msgs", {}).get(target, []) or [])
        if m is not None and author_ok(m)]
+        with tolerated():
+            extra += [m for m in self.p._local_artist_msgs(target) if author_ok(m)]
         if extra:
             groups.append(extra)
         for group in groups:
@@ -1306,6 +1425,20 @@ class _QueueEditorLibraryViews:
 
     def _lib_artist_msgs(self, key):
         return self._lib_artist_scan(key)[0]
+
+    def _lib_on_page(self, kind, ref):
+        """True when the Library is showing the details page (kind, ref): Select all only makes sense there."""
+        try:
+            if getattr(self, "tab", None) != "library":
+                return False
+            k, r = self.lib_state
+            if k != kind:
+                return False
+            if isinstance(ref, (tuple, list)):
+                return tuple(int(x) for x in r) == tuple(int(x) for x in ref)
+            return str(r) == str(ref)
+        except Exception:
+            return False
 
     def _lib_on_artist_page(self, name):
         try:
@@ -1383,7 +1516,7 @@ class _QueueEditorLibraryViews:
             self._lib_empty_loading_view(strings("loading_tracks"))
             return
         if not msgs:
-            self._lib_hint(strings("no_cached_tracks_rescan_the_chat"))
+            self._lib_empty_state(strings("no_cached_tracks_rescan_the_chat"))
             return
         src = ("artist", key)
         qname, qcover = a["n"], None

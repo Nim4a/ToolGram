@@ -148,7 +148,7 @@ class _PluginQueueCacheSearch:
                     editor = getattr(self, "_editor", None)
                     if editor is not None:
                         run_on_ui_thread(editor._update_title)
-        self._post(lambda: self._start_topic_queue_hydration(current, scope, generation), 250)
+        self._post(lambda: self._start_topic_queue_hydration(current, scope, generation), 900)
 
     def _start_topic_queue_hydration(self, tapped_message, scope, generation):
         if generation != getattr(self, "_topic_hydration_generation", -1):
@@ -599,13 +599,13 @@ class _PluginQueueCacheSearch:
                 return True
         return False
 
-    _MAX_QUEUE_STEPS = (250, 500, 1000, 2000, 5000, 10000, 0)
+    _MAX_QUEUE_STEPS = (100, 250, 500, 1000, 2000, 5000, 0)
 
     def _max_queue_songs(self):
         try:
-            idx = int(self.get_setting("max_queue_songs", 2))
+            idx = int(self.get_setting("max_queue_songs", 3))
         except Exception:
-            idx = 2
+            idx = 3
         steps = self._MAX_QUEUE_STEPS
         return steps[idx] if 0 <= idx < len(steps) else 1000
 

@@ -116,6 +116,210 @@ def note_pressure(bad):
             _streak[1] = 0
 
 
+# --- Tint bus -------------------------------------------------------------------------------
+# One source of truth for "the color of the playing cover", shared with Music Theme.
+#
+#   Music + (this module) decodes the cover ONCE and publishes the result here.
+#   Music Theme subscribes, applies it to Telegram's theme, then calls theme_applied().
+#   While the theme carries the tint (theme_driven()), Music + stops running its own
+#   animated per-view tinting and only re-reads palette colors from the theme, once, after
+#   the theme has settled. Data flows one way (cover -> color -> theme -> palette), so
+#   nothing can feed back into the sampler.
+API_VERSION = 4  # 4: alive / request_mode / theme_ready
+_bus = {"epoch": 0, "owner": None, "applied": None, "until": 0.0, "probe": None}
+_subs = []
+_mode_subs = []
+_mode = [1]
+SETTLE_S = 1.8
+
+
+_alive = [False]
+_setter = [None]
+
+
+def alive():
+    """True while the Music + plugin is loaded and enabled (the module itself outlives a disable)."""
+    return _alive[0]
+
+
+def set_alive(flag):
+    """Music + calls this on load (True) and unload (False). Subscribers of the mode channel are told, so Music Theme
+    notices a disabled / re-enabled Music + at once instead of acting on a stale module."""
+    flag = bool(flag)
+    if flag == _alive[0]:
+        return
+    _alive[0] = flag
+    for cb in list(_mode_subs):
+        try:
+            cb(_mode[0])
+        except Exception:
+            pass
+
+
+_theme_subs = []
+
+
+def subscribe_theme(cb):
+    if cb not in _theme_subs:
+        _theme_subs.append(cb)
+    return cb
+
+
+def unsubscribe_theme(cb):
+    try:
+        _theme_subs.remove(cb)
+    except ValueError:
+        pass
+
+
+def theme_ready():
+    """Music Theme finished writing its colours into the theme. Its theme events fire before the palette is complete
+    (the Material You colours land a second or two later), so Music + re-reads the palette again here."""
+    for cb in list(_theme_subs):
+        try:
+            cb()
+        except Exception:
+            pass
+
+
+def set_mode_setter(fn):
+    """Music + registers the function that really changes the artwork tint mode (settings, engine, bus)."""
+    _setter[0] = fn
+
+
+def request_mode(m):
+    """Ask Music + to switch the artwork tint mode (Music Theme does this once on its first install)."""
+    fn = _setter[0]
+    if fn is None:
+        return False
+    try:
+        fn(int(m))
+        return True
+    except Exception:
+        return False
+
+
+def mode():
+    """Artwork tint mode chosen in Music + settings: 0 off, 1 tint player, 2 tint Telegram theme.
+    Music Theme only tints Telegram in mode 2 while Music + is installed."""
+    return _mode[0]
+
+
+def set_mode(m):
+    m = int(m)
+    if m == _mode[0]:
+        return
+    _mode[0] = m
+    for cb in list(_mode_subs):
+        try:
+            cb(m)
+        except Exception:
+            pass
+
+
+def subscribe_mode(cb):
+    if cb not in _mode_subs:
+        _mode_subs.append(cb)
+    return cb
+
+
+def unsubscribe_mode(cb):
+    try:
+        _mode_subs.remove(cb)
+    except ValueError:
+        pass
+
+
+def epoch():
+    return _bus["epoch"]
+
+
+def subscribe(cb):
+    if cb not in _subs:
+        _subs.append(cb)
+    return cb
+
+
+def unsubscribe(cb):
+    try:
+        _subs.remove(cb)
+    except ValueError:
+        pass
+
+
+def _notify(c):
+    _bus["epoch"] += 1
+    ep = _bus["epoch"]
+    for cb in list(_subs):
+        try:
+            cb(c, ep)
+        except Exception:
+            pass
+
+
+def publish(c, key=None):
+    """A cover finished sampling. Fired even when the color is unchanged so subscribers can tell
+    'same color, new track' from 'still waiting'."""
+    _state["c"] = c
+    _notify(c)
+
+
+def set_probe(fn):
+    """Music + registers a callable telling subscribers whether the engine is producing colors."""
+    _bus["probe"] = fn
+
+
+def engine_on():
+    fn = _bus["probe"]
+    try:
+        return bool(fn()) if fn is not None else True
+    except Exception:
+        return True
+
+
+def release_theme(owner=None):
+    if owner is None or _bus["owner"] == owner:
+        _bus["owner"] = None
+        _bus["applied"] = None
+        _bus["until"] = 0.0
+
+
+def theme_applied(c, owner="theme", settle_s=SETTLE_S):
+    """Music Theme is switching Telegram's theme to a palette seeded by c (called just before the
+    switch, so Music + already knows the theme carries the tint when the theme events arrive)."""
+    _bus["owner"] = owner
+    _bus["applied"] = int(c) & 0xFFFFFF
+    _bus["until"] = time.monotonic() + float(settle_s)
+
+
+def theme_driven():
+    return _bus["owner"] is not None and _bus["applied"] is not None
+
+
+def settling():
+    return time.monotonic() < _bus["until"]
+
+
+def _night():
+    try:
+        from .compat import find_class
+        return bool(find_class("org.telegram.ui.ActionBar.Theme").isCurrentThemeNight())
+    except Exception:
+        return False
+
+
+_REF_NIGHT, _REF_DAY = -0xE8E8E9, -1
+
+
+def ref_bg(bg):
+    """Background the sampler fits against. While Music Theme owns the theme, the real background
+    moves with the tint (Monet palettes), so fitting against it would make the color depend on its
+    own output. A fixed per-polarity reference keeps the result a pure function of the cover."""
+    if not theme_driven():
+        return bg
+    return _REF_NIGHT if _night() else _REF_DAY
+
+
 def current():
     return _state["c"]
 
@@ -125,7 +329,10 @@ def set_dur(ms):
 
 
 def set_current(c):
+    was = _state["c"]
     _state["c"] = c
+    if c is None and was is not None:
+        _notify(None)
 
 
 def _lin(v):

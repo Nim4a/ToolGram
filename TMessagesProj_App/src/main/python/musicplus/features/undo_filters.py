@@ -70,18 +70,94 @@ class _PluginUndoFilters:
                     mc.seekToProgress(m, jfloat(0.0) if jfloat else 0.0)
         add("playMessage", pm_before, pm_after)
         add("pauseMessage", None, lambda param: self._ghost_watch())
+        with tolerated():
+            from .. import advance as _advance
+            _advance.install(self, add)
+        with tolerated():
+            from .. import memguard as _memguard
+            _memguard.start(self)
+            add("playMessage", None, lambda param: _memguard.note_play(self))
         self._install_focus_guard(add)
 
 
     def _install_focus_guard(self, add):
-        def clear_flag(param):
+        """Telegram resumes music after a short interruption (another app, a call) through resumeAudioOnFocusGain.
+        We clear that flag so a track the user paused never restarts by itself, but a pause caused by losing audio
+        focus must keep it, or our music stays silent once the other app is done."""
+        def set_flag(mc, value):
             with tolerated():
-                mc = param.thisObject
                 f = mc.getClass().getDeclaredField("resumeAudioOnFocusGain")
                 f.setAccessible(True)
-                f.setBoolean(mc, False)
+                f.setBoolean(mc, bool(value))
+
+        def focus_recent():
+            # Active from the moment focus is lost until it comes back: a recording or a call can last far longer than
+            # a fixed window, and any pause/cleanup inside it must not drop the resume flag.
+            if self.__dict__.get("_focus_lost_active"):
+                return time.monotonic() - float(self.__dict__.get("_focus_loss_t", 0.0)) < 900.0
+            return time.monotonic() - float(self.__dict__.get("_focus_loss_t", 0.0)) < 2.0
+
+        def clear_for(name):
+            def clear_flag(param):
+                with tolerated():
+                    if name == "pauseMessage" and focus_recent():
+                        return
+                    if name == "cleanupPlayer":
+                        self._focus_lost_active = False
+                        self._focus_was_playing = False
+                    set_flag(param.thisObject, False)
+            return clear_flag
+
+        def focus_before(param):
+            with tolerated():
+                fc = int(param.args[0])
+                if fc == 1:
+                    return
+                if fc not in (-2, -1):
+                    return
+                mc = param.thisObject
+                playing = mc.getPlayingMessageObject() is not None and not bool(mc.isMessagePaused())
+                if fc == -2:
+                    if playing:
+                        self._focus_was_playing = True
+                        self._focus_loss_t = time.monotonic()
+                        self._focus_lost_active = True
+                        self._focus_msg = mc.getPlayingMessageObject()
+                else:
+                    self._focus_lost_active = False
+                    self._focus_was_playing = False
+
+        def focus_after(param):
+            with tolerated():
+                fc = int(param.args[0])
+                mc = param.thisObject
+                if fc == 1:
+                    was = bool(self.__dict__.get("_focus_was_playing")) and bool(self.__dict__.get("_focus_lost_active"))
+                    msg = self.__dict__.get("_focus_msg")
+                    self._focus_lost_active = False
+                    self._focus_was_playing = False
+                    if not was:
+                        return
+
+                    def resume():
+                        # Telegram resumes through resumeAudioOnFocusGain; if anything swallowed that, do it here.
+                        with tolerated():
+                            pm = mc.getPlayingMessageObject()
+                            if pm is not None and bool(mc.isMessagePaused()) and (msg is None or self._msg_key(pm) == self._msg_key(msg)):
+                                mc.playMessage(pm)
+                    run_on_ui_thread(resume, 450)
+                    return
+                if fc != -2 or not self.__dict__.get("_focus_was_playing"):
+                    return
+
+                def fix():
+                    with tolerated():
+                        if mc.getPlayingMessageObject() is not None and bool(mc.isMessagePaused()):
+                            set_flag(mc, True)
+                run_on_ui_thread(fix, 300)
         for name in ("playMessage", "pauseMessage", "cleanupPlayer"):
-            add(name, None, clear_flag)
+            add(name, None, clear_for(name))
+        add("onAudioFocusChange", focus_before, focus_after)
 
     UNDO_SECONDS = 5
     _pundo_token = 0
@@ -131,13 +207,13 @@ class _PluginUndoFilters:
             self._pundo_act = Run(undo_action)
             self._pundo_exp = Run(expire_action)
             try:
-                factory = find_class("org.telegram.ui.Components.BulletinFactory").of(get_last_fragment())
+                factory = self._bf()
                 b = factory.createUndoBulletin(text, self._pundo_act, self._pundo_exp)
                 self._pundo_bulletin = b
                 b.show()
             except Exception:
                 try:
-                    factory = find_class("org.telegram.ui.Components.BulletinFactory").of(get_last_fragment())
+                    factory = self._bf()
                     dur = int(getattr(find_class("org.telegram.ui.Components.Bulletin"), "DURATION_PROLONG",
                 self.UNDO_SECONDS * 1000))
                     b = factory.createSimpleBulletin(0, text, strings("undo"), dur, False, self._pundo_act)
@@ -148,6 +224,14 @@ class _PluginUndoFilters:
                     self._pundo_hide(hide_bulletin=False)
                     self._bulletin(text)
         run_on_ui_thread(go)
+
+    def _bf(self):
+        """Bulletin factory: inside the sheet's window when it is open (else it'd draw under the sheet)."""
+        ed = self.__dict__.get("_editor")
+        if ed is not None:
+            with tolerated():
+                return ed._bulletin_factory()
+        return find_class("org.telegram.ui.Components.BulletinFactory").of(get_last_fragment())
 
     _filter_entry = None
     _filter_skip = False
@@ -273,10 +357,56 @@ class _PluginUndoFilters:
         except Exception:
             return False
 
+    _MEMO_FNS = ("_profile_activity_user_id", "_is_media_search_active", "_get_search_query", "_detect_topic_id")
+
+    def _install_scope_memo(self):
+        """One tap evaluates the same fragment questions (profile? search? topic?) in two hooks; answer the second
+        from the first for a moment instead of walking the fragment's fields again."""
+        from .. import reflect
+        memo = self.__dict__.setdefault("_scope_memo", {})
+
+        def ident(x):
+            if x is None or isinstance(x, (int, str, float, bool)):
+                return x
+            try:
+                return ("j", reflect.identity_hash(x))
+            except Exception:
+                return ("p", id(x))
+
+        for name in self._MEMO_FNS:
+            orig = getattr(self, name, None)
+            if orig is None or getattr(orig, "_memoized", False):
+                continue
+
+            def wrapped(*a, _o=orig, _n=name):
+                key = (_n,) + tuple(ident(x) for x in a)
+                hit = memo.get(key)
+                now = time.monotonic()
+                if hit is not None and now - hit[0] < 0.6:
+                    return hit[1]
+                val = _o(*a)
+                if len(memo) > 64:
+                    memo.clear()
+                memo[key] = (now, val)
+                return val
+            wrapped._memoized = True
+            setattr(self, name, wrapped)
+
     def _make_set_playlist_hook(self):
         plugin = self
         class SetPlaylistHook(MethodHook):
             def before_hooked_method(self, param):
+                with tolerated():
+                    from .. import debuglayer
+                    def _st():
+                        frag = get_last_fragment()
+                        cur = param.args[1] if len(param.args) > 1 else None
+                        return "%s\nmedia_search=%s global_search=%s profile_uid=%s active_filter=%s scope=%s" % (
+                            debuglayer.fragment_chain(), plugin._is_media_search_active(frag),
+                            plugin._global_search_params(param.args) is not None,
+                            plugin._profile_activity_user_id(frag, cur) if cur is not None else None,
+                            plugin._active_filter, getattr(plugin, "_queue_scope_key", None))
+                    debuglayer.hit("setPlaylist", 6.0, 8, _st)
                 with tolerated():
                     if getattr(plugin, "_lib_bypass", False):
                         plugin._force_no_load_music(param)
@@ -337,9 +467,13 @@ class _PluginUndoFilters:
                     if topic_id == 0 and not query:
                         if plugin._active_filter is not None:
                             plugin._unlock_playlist()
-                        plugin._name_queue(current, fragment, 0, None)
-                        if is_chat:
-                            plugin._schedule_topic_queue_hydration(current, 0, None, expected_filter="chat")
+                        def later(current=current, fragment=fragment, is_chat=is_chat):
+                            with tolerated():
+                                plugin._name_queue(current, fragment, 0, None)
+                            if is_chat:
+                                with tolerated():
+                                    plugin._schedule_topic_queue_hydration(current, 0, None, expected_filter="chat")
+                        run_on_ui_thread(later, 700)  # after the first frames of the new track, not during them
                         return
                     plugin._name_queue(current, fragment, topic_id, query)
                     filtered = plugin._filter_messages(messages, topic_id, query, current)

@@ -10,6 +10,7 @@ from ..helpers import _http_stream, _http_text
 from ..android import _cls, _mix, _layoutchg_proxy
 from ..stores import _LazyTracks, _ProgressiveChatTracks
 from ..safe import tolerated
+from .. import crashlog
 
 
 class _QueueEditorLibraryExt:
@@ -345,7 +346,9 @@ class _QueueEditorLibraryExt:
             lead = self._artist_avatar(key, self.dp(48), name, views={})
         p._collection_sheet(
        act, name, meta, play_next, add_to,
+       play=guarded(lambda: p._lib_play_msgs(msgs, "play", name=qname, source_key=qsrc, cover=qcover)),
        select=select_tracks if msgs else None,
+       select_disabled=not self._lib_on_artist_page(key),
        exclude=exclude_from_queue if msgs else None,
        extras=extras,
        danger=[(strings("remove_from_library"),
@@ -361,9 +364,21 @@ class _QueueEditorLibraryExt:
        if cached is not None else (self._lib_cached_meta(c) or strings(self._CHAT_KIND_KEYS.get(self._lib_chat_kind(c, acc), "chat"))))
         return acc, sub
 
+    @staticmethod
+    def _lib_saved_split(c):
+        """Saved Messages is stored as "Saved Messages · Name"; show the short title, keep Name as subtitle."""
+        n = str(c.get("n") or "")
+        if c.get("s") and " \u00b7 " in n:
+            t, tail = n.split(" \u00b7 ", 1)
+            return t, tail
+        return n, ""
+
     def _lib_chat_row(self, c, first, last):
         acc, sub = self._lib_chat_info(c)
-        self._lib_row(c["n"], sub, (lambda k=(c["d"], c["t"]): self._lib_go("chat", k)),
+        title, tail = self._lib_saved_split(c)
+        if tail:
+            sub = tail + " \u00b7 " + sub if sub else tail
+        self._lib_row(title, sub, (lambda k=(c["d"], c["t"]): self._lib_go("chat", k)),
        first, last, glyph=("msg_groups", "msg_discussion", "msg_channel"), avatar_did=int(c["d"]), avatar_acc=acc,
        reorder_type="chats", reorder_id=(int(c["d"]), int(c["t"])),
        type_icons=self._TYPE_ICONS.get(self._lib_chat_kind(c, acc)),
@@ -371,9 +386,13 @@ class _QueueEditorLibraryExt:
 
     def _lib_chat_card(self, c, grid_row):
         acc, sub = self._lib_chat_info(c)
+        title, tail = self._lib_saved_split(c)
+        if tail:
+            sub = tail + " \u00b7 " + sub if sub else tail
         self._lib_round_card(
        grid_row, lambda size: self._lib_avatar_tile(int(c["d"]), acc, size, True),
-       c["n"], sub, lambda k=(c["d"], c["t"]): self._lib_go("chat", k), (strings("chat") + ": "),
+       title, sub, lambda k=(c["d"], c["t"]): self._lib_go("chat", k), (strings("chat") + ": "),
+       two_line=bool(c.get("s")),
        reorder_type="chats", reorder_id=(int(c["d"]), int(c["t"])),
        menu_cb=lambda k=(c["d"], c["t"]): self._lib_chat_menu(k))
 
@@ -381,10 +400,30 @@ class _QueueEditorLibraryExt:
         uid = int(friend.get("d", friend.get("id", 0)) or 0)
         acc = int(friend.get("a", 0) or 0)
         cached = self.p._friend_track_cache.get((acc, uid))
-        sub = (self._lib_tracks_meta(len(cached), self._lib_message_minutes(cached))
-       if cached is not None else
-       (self._lib_cached_meta(friend) or strings("profile_playlist_tap_to_load")))
+        tot = self._lib_friend_totals(friend, cached, uid)
+        sub = (self._lib_tracks_meta(*tot) if tot is not None
+               else strings("profile_playlist_tap_to_load"))
         return uid, acc, sub
+
+    def _lib_friend_totals(self, friend, cached, uid):
+        """(tracks, minutes) for the card: profile music plus the music found in groups.
+
+        Group results live in memory only while the scan runs, so the last finished scan's totals are
+        stored on the friend (gn/gm) and used until a live scan has found at least as much."""
+        n = m = None
+        if cached is not None:
+            n, m = len(cached), int(self._lib_message_minutes(cached) or 0)
+        elif friend.get("cn") is not None:
+            n, m = int(friend["cn"]), int(friend.get("cm", 0) or 0)
+        gn, gm = int(friend.get("gn") or 0), int(friend.get("gm") or 0)
+        st = self._lib_group_state(uid)
+        if st is not None:
+            live = self._lib_friend_group_msgs(uid)
+            if live and (st["done"] or len(live) >= gn):
+                gn, gm = len(live), int(self._lib_message_minutes(live) or 0)
+        if n is None and not gn and friend.get("gn") is None:
+            return None
+        return (n or 0) + gn, (m or 0) + gm
 
     def _lib_friend_row(self, friend, first, last):
         uid, acc, sub = self._lib_friend_info(friend)
@@ -467,7 +506,7 @@ class _QueueEditorLibraryExt:
             with tolerated():
                 title = self._title_of(message)
                 artist = self._author_of(message)
-                if not contains(title):
+                if not (contains(title) or contains(artist)):
                     return
                 key = self._lib_key(message)
                 if key is not None and key in track_seen:
@@ -486,7 +525,7 @@ class _QueueEditorLibraryExt:
             rows = getattr(msgs, "rows", None)
             if rows is not None:
                 for n, r in enumerate(rows):
-                    if contains(str(r.get("t") or "")):
+                    if contains(r.get("t")) or contains(r.get("a")):
                         add_message_track(msgs[n])
                         if len(track_hits) >= 30:
                             break
@@ -497,7 +536,7 @@ class _QueueEditorLibraryExt:
             for track in pl.get("tracks", []) or []:
                 title = str(track.get("t", "") or "")
                 artist = str(track.get("a", "") or "")
-                if not contains(title):
+                if not (contains(title) or contains(artist)):
                     continue
                 try:
                     key = (int(track.get("i", 0)), int(track.get("d", 0)))
@@ -517,12 +556,27 @@ class _QueueEditorLibraryExt:
         total = len(artists) + len(albums) + len(playlists) + len(chats) + len(friends) + len(track_hits)
         self._lib_label(strings("search_results"), strings("n_matches", total))
         if not total:
-            self._lib_hint(strings("no_results_for_n_try_an", self.lib_search_query.strip()))
+            self._lib_empty_state(strings("no_results_for_n_try_an", self.lib_search_query.strip()), 160)
+            self._lib_tg_search(query, track_seen)
             return
+        if self.__dict__.get("_lib_search_exp_q") != query:
+            self._lib_search_exp_q = query
+            self.__dict__.setdefault("_lib_search_exp", set()).clear()
+        full, extras = {}, {}
+        def cap(title, lst):
+            shown, extra = self._lib_capped(title, lst)
+            full[title], extras[title] = len(lst), extra
+            return shown
+        artists = cap(strings("artists"), artists)
+        albums = cap(strings("albums"), albums)
+        playlists = cap(strings("playlists"), playlists)
+        track_hits = cap(strings("tracks"), track_hits)
+        chats = cap(strings("chats"), chats)
+        friends = cap(strings("friends"), friends)
         def add_section(title, entries, count_text=None):
             if not entries:
                 return
-            self._lib_label(title, count_text or str(len(entries)))
+            self._lib_label(title, count_text or str(full.get(title, len(entries))), extra=extras.get(title))
             for i, entry in enumerate(entries):
                 yield i, entry
         for i, artist in add_section(strings("artists"), artists):
@@ -573,13 +627,16 @@ class _QueueEditorLibraryExt:
             self._lib_chat_row(chat, i == 0, i == len(chats) - 1)
         for i, friend in add_section(strings("friends"), friends):
             self._lib_friend_row(friend, i == 0, i == len(friends) - 1)
-        if len(track_hits) >= 30:
+        if full.get(strings("tracks"), 0) >= 30:
             self._lib_hint(strings("showing_the_first_30_track_matches"))
+        self._lib_tg_search(query, track_seen)
 
     def _lib_home(self):
         p = self.p
         d = p._lib_data()
         def playlists():
+            with tolerated():
+                p._smart_sync()
             p._lib_liked_playlist(True)
             p._dl_pl(True)
             p._pp_pl(True)
@@ -591,22 +648,29 @@ class _QueueEditorLibraryExt:
           sort=self._lib_playlist_list_sort_menu, sort_desc=strings("sort_playlists"))
             self._lib_prefetch_covers(pls)
             if not pls:
-                self._lib_hint(strings("no_playlists_yet_use_add_to"))
+                self._lib_empty_state(strings("no_playlists_yet_use_add_to"), 128)
         def chats():
             entries = d.get("chats", [])
-            self._lib_section("chats", strings("chats"), entries, self._lib_chat_row, self._lib_chat_card)
+            self._lib_section("chats", strings("chats"), entries, self._lib_chat_row, self._lib_chat_card,
+                              sort=self._lib_chat_sort_menu, sort_desc=strings("sort_chats"))
+            self._lib_row(strings("chats_pick_row"), strings("chats_pick_row_sub"), self._lib_chats_pick, True, True,
+                          tile_fn=lambda cd: self._lib_tile_b(None, cd, None, None, ("msg_add", "msg_contact_add", "msg_groups")),
+                          description=strings("chats_pick_row"), top_margin_dp=8)
             if not entries:
-                self._lib_hint(strings("add_a_chat_from_its_music"))
+                self._lib_empty_state(strings("add_a_chat_from_its_music"), 128)
         def friends():
             entries = d.get("friends", [])
             self._lib_section("friends", strings("friends"), entries, self._lib_friend_row, self._lib_friend_card)
             if not entries:
-                self._lib_hint(strings("add_a_user_from_their_music"))
+                self._lib_empty_state(strings("add_a_user_from_their_music"), 128)
         section_builders = {
        "playlists": playlists,
        "chats": chats,
        "friends": friends,
        "artists": self._lib_artists_section,
+       "local": self._lib_local_section,
+       "recent": self._lib_recent_section,
+       "stats": self._lib_stats_section,
        }
         order = list(p._library_section_order())
         if self.__dict__.get("_lib_shown", False) or len(order) < 2:
@@ -624,7 +688,7 @@ class _QueueEditorLibraryExt:
             except Exception:
                 self._lib_hint(strings("library_couldnt_load"))
             with tolerated():
-                if self.tab == "library":
+                if self._lib_tab():
                     n1 = int(box.getChildCount())
                     for k in range(n0, min(n1, n0 + 14)):
                         v = box.getChildAt(k)
@@ -648,7 +712,7 @@ class _QueueEditorLibraryExt:
             self.p._lib_save()
         self._lib_render()
 
-    def _lib_track_menu(self, m, t=None, pid=None, selectable=True):
+    def _lib_track_menu(self, m, t=None, pid=None, selectable=True, stats_remove=False):
         p, act = self.p, self.act
         track_key = self._lib_key(m, t)
         if m is None:
@@ -662,9 +726,7 @@ class _QueueEditorLibraryExt:
                 p._resolver.retry([self._lib_key(track=t)])
                 self._lib_render()
                 return
-            if pid:
-                self._lib_remove_track(pid, t)
-                p._bulletin(strings("removed_the_unavailable_track"))
+            p._unavail_track_dialog(t, None, pid, after=self._lib_render)
             return
         hero = [(strings("play_next"), lambda: p._lib_play_msgs([m], "next", keep_order=False), False),
        p._hero_add_to(act, m)]
@@ -672,6 +734,8 @@ class _QueueEditorLibraryExt:
             hero.append((strings("select"), lambda: self._lib_begin_selection(track_key), False))
         if pid:
             hero.append((strings("remove"), lambda: self._lib_remove_track(pid, t), True))
+        if stats_remove and t is not None:
+            hero.append((strings("remove_from_stats"), lambda: self._lib_stats_remove(t), True))
         p._track_sheet(act, m, hero, editor=self)
 
     def _lib_undo_tracks(self, pid, snap, text, done_text):
@@ -770,7 +834,9 @@ class _QueueEditorLibraryExt:
        lambda: p._lib_play(act, tracks, "next", name=name),
        lambda: p._lib_add_to_sheet(
        act, (lambda cb: cb(tracks)), name, strings("n_tracks", len(tracks)), exclude=pid),
+       play=lambda: p._lib_play(act, tracks, "play", name=name, source_key=("playlist", pid)),
        select=lambda: self._lib_select_all_menu(),
+       select_disabled=not self._lib_on_page("pl", pid),
        exclude=lambda: p._exclude_from_queue(self._lib_known(tracks), name),
        extras=[
        (strings("sort_tracks"), strings("sort_by_title_artist_duration_or"), False,
@@ -782,6 +848,32 @@ class _QueueEditorLibraryExt:
        act, name, lambda cb: p._lib_resolve(act, tracks, cb), len(tracks)))]),
        danger=[] if p._lib_protected(pl) else [(strings("delete_playlist"), "", True, delete)],
        playlist=pl)
+
+    def _dl_autoclean(self, pl):
+        """Downloaded Songs only lists what is on disk: drop tracks whose file is gone (folder still there)
+        or whose message is known and not downloaded, with no prompt."""
+        p = self.p
+        tracks = pl["tracks"]
+        msgs = self._lib_known(tracks)
+        rs = p._resolver
+        stale = []
+        for t, m in zip(tracks, msgs):
+            lf = str(t.get("lf") or "")
+            if lf:
+                f = jclass("java.io.File")(lf)
+                par = f.getParentFile()
+                if (not bool(f.exists())) and par is not None and bool(par.exists()):
+                    stale.append(t)
+            elif m is not None:
+                if not p._is_downloaded(m) and not p._is_loading(m):
+                    stale.append(t)
+            elif rs.state((int(t["i"]), int(t["d"]))) == "gone":
+                stale.append(t)
+        if stale:
+            ids = {id(t) for t in stale}
+            pl["tracks"] = [t for t in tracks if id(t) not in ids]
+            p._lib_save()
+            p._bulletin(strings("removed_n_not_downloaded", len(stale)))
 
     def _lib_playlist_view(self, pid):
         p = self.p
@@ -795,11 +887,13 @@ class _QueueEditorLibraryExt:
         name = pl["name"]
         act = self.act
         dl = pid == "downloaded"
-        if pid == "profile" and p._pp_last is None:
-            p._pp_pull()
         rs = p._resolver
         def tkey(t):
             return (int(t["i"]), int(t["d"]))
+        if dl:
+            with tolerated():
+                self._dl_autoclean(pl)
+            tracks = pl["tracks"]
         ghosts = self.__dict__.setdefault("_pl_ghosts", {}).setdefault(pid, [])
         if ghosts:
             tracks = list(tracks)
@@ -818,16 +912,10 @@ class _QueueEditorLibraryExt:
                 par = f.getParentFile()
                 return (not bool(f.exists())) and par is not None and bool(par.exists())
             return False
-        if pid != "profile":
-            shown = {id(g[1]) for g in ghosts}
-            fresh = [(i, t) for i, (t, m) in enumerate(zip(tracks, msgs))
-                     if m is None and id(t) not in shown and rs.state(tkey(t)) == "gone" and droppable(t)]
-            if fresh:
-                ghosts.extend(fresh)
-                gone_ids = {id(t) for _, t in fresh}
-                pl["tracks"] = [t for t in pl["tracks"] if id(t) not in gone_ids]
-                p._liked_cache = None
-                p._lib_save()
+        if pid != "profile" and not dl:
+            pend = [t for t, m in zip(tracks, msgs)
+                    if m is None and rs.state(tkey(t)) == "gone" and droppable(t)]
+            self.__dict__.setdefault("_pl_pending", {})[pid] = pend
         loading_n = sum(1 for t, m in zip(tracks, msgs) if m is None and rs.state(tkey(t)) == "loading")
         failed_n = sum(1 for t, m in zip(tracks, msgs) if m is None and rs.state(tkey(t)) == "failed")
         meta = self._lib_tracks_meta(len(tracks), p._lib_minutes(tracks))
@@ -853,7 +941,7 @@ class _QueueEditorLibraryExt:
             if fixed:
                 p._lib_save()
         if not tracks:
-            self._lib_hint((strings("searching_for_downloaded_songs") if p.__dict__.get("_dl_busy") or p.__dict__.get("_dl_deep_busy")
+            self._lib_empty_state((strings("searching_for_downloaded_songs") if p.__dict__.get("_dl_busy") or p.__dict__.get("_dl_deep_busy")
           else "No downloaded songs yet. Tap the sync button to search.") if dl else
           strings("this_playlist_is_empty_use_add"))
         def dl_tail():
@@ -870,9 +958,10 @@ class _QueueEditorLibraryExt:
                 p._dl_scan(lambda: p._dl_deep(done))
                 if self.lib_state == ("pl", pid):
                     self._lib_render()
-            self._lib_row(strings("search_again") if deep else strings("find_downloaded_songs"),
-          strings("look_through_telegrams_downloaded_files"), dig, True, True,
-          glyph=("msg_add",), description=strings("find_more_downloaded_songs"), top_margin_dp=8)
+            busy = bool(p.__dict__.get("_dl_busy") or p.__dict__.get("_dl_deep_busy"))
+            self._lib_tail_row(strings("searching_for_downloaded_songs") if busy else
+                               strings("search_again") if deep else strings("find_downloaded_songs"),
+                               dig, busy=busy)
         def profile_note():
             self._lib_hint(strings("profile_playlist_note"))
         tail = dl_tail if dl else profile_note if pid == "profile" else None
@@ -918,7 +1007,7 @@ class _QueueEditorLibraryExt:
                     on_batch(*b)
         if key in self.lib_loading:
             return
-        chat = next((c for c in p._lib_data()["chats"] if (c["d"], c["t"]) == key), None)
+        chat = p._lib_chat_entry(key)
         if chat is None:
             for fn in self.lib_waiters.pop(key, []):
                 fn([])
@@ -947,7 +1036,7 @@ class _QueueEditorLibraryExt:
             for fn in self.lib_waiters.pop(key, []):
                 with tolerated():
                     fn(used)
-            if self.lib_state == ("chat", key):
+            if self._lib_on_chat(key):
                 self._lib_render()
         def ready(used):
             if not since_id:
@@ -997,10 +1086,12 @@ class _QueueEditorLibraryExt:
             stale = None
             with tolerated():
                 stale = p._chat_track_cache.revive(key)
+            if stale is None:
+                self.__dict__.setdefault("_lib_failed", set()).add(key)
             for fn in self.lib_waiters.pop(key, []):
                 with tolerated():
                     fn(stale if stale is not None else [])
-            if stale is not None and self.lib_state == ("chat", key):
+            if self._lib_on_chat(key):
                 self._lib_render()
         def batches(batch, count, total):
             cbs, buf = bb.setdefault(key, ([], []))
@@ -1008,9 +1099,35 @@ class _QueueEditorLibraryExt:
             for cb in list(cbs):
                 with tolerated():
                     cb(batch, count, total)
-        self.handler.post(self.Run(lambda: p._fetch_scope_tracks(
-       None, chat["d"], chat["t"], [], ready, act, on_fail=failed,
-       since_id=since_id, on_batch=batches, silent=True)))
+        def launch(acc):
+            self.handler.post(self.Run(lambda: p._fetch_scope_tracks(
+           None, chat["d"], chat["t"], [], ready, act, on_fail=failed,
+           since_id=since_id, on_batch=batches, silent=True, acc=acc)))
+        def unreachable(msg):
+            p._bulletin(msg, error=True)
+            failed()
+        acc0 = self._lib_live_acc(chat)
+        if acc0 is None and int(chat["d"]) < 0:
+            self._lib_wait_account(chat, launch, unreachable)
+        else:
+            launch(acc0)
+
+    def _lib_wait_account(self, chat, go, fail, waited=0):
+        """The chat's account is logged out. Wait briefly for the @username re-link to find another
+        account; without a saved username (or on timeout) report it instead of loading forever."""
+        p = self.p
+        a = int(chat.get("a", 0) or 0)
+        if p._acc_live(a):
+            go(a)
+            return
+        name = str(chat.get("n") or "")
+        if not str(chat.get("u") or "").strip():
+            fail(strings("chat_unreachable_no_username", name))
+            return
+        if waited >= 20000:
+            fail(strings("chat_unreachable_timeout", name))
+            return
+        self.handler.postDelayed(self.Run(lambda: self._lib_wait_account(chat, go, fail, waited + 1000)), 1000)
 
     def _lib_stream_begin(self, key, base=None, mode="initial", known_ids=None):
         key = tuple(key)
@@ -1092,11 +1209,11 @@ class _QueueEditorLibraryExt:
         with tolerated():
             stream["total"] = max(int(stream.get("total", 0) or 0), int(total or 0))
         with tolerated():
-            if stream["total"] and self.lib_state == ("chat", key):
+            if stream["total"] and self._lib_on_chat(key):
                 self._sync_pct_set(min(99, int(100 * int(stream["count"]) / int(stream["total"]))))
         if self.__dict__.get("_lib_replay"):
             return
-        viewing = self.tab == "library" and self.lib_state == ("chat", key)
+        viewing = self._lib_tab() and self._lib_on_chat(key)
         if viewing:
             self.p._activity_status(("chat_stream", key), None)
         else:
@@ -1122,6 +1239,8 @@ class _QueueEditorLibraryExt:
     def _lib_chat_rescan(self, key, full=False):
         p, act = self.p, self.act
         key = tuple(key)
+        self.__dict__.setdefault("_lib_failed", set()).discard(key)
+        p.__dict__.setdefault("_lib_empty", set()).discard(key)
         old = p._chat_track_cache.get(key)
         before = len(old) if old is not None else 0
         prep_key = ("chat_rescan_prep", key)
@@ -1155,7 +1274,7 @@ class _QueueEditorLibraryExt:
                 self._lib_stream_begin(
             key, base=old if old is not None else [], mode="rescan",
             known_ids=known_ids)
-                if self.tab == "library" and self.lib_state == ("chat", key):
+                if self._lib_tab() and self._lib_on_chat(key):
                     self._lib_render()
                 def finished(found):
                     with tolerated():
@@ -1207,6 +1326,12 @@ class _QueueEditorLibraryExt:
                 return
             self._lib_fetch_chat_tracks(key, act, lambda found: p._lib_play_msgs(
           found, "next", name=chat["n"]))
+        def play_all():
+            if sc:
+                p._lib_play_msgs(scoped(), "play", name=sc["name"], source_key=sc["src"])
+                return
+            self._lib_fetch_chat_tracks(key, act, lambda found: p._lib_play_msgs(
+          found, "play", name=chat["n"]))
         def add_to():
             if sc:
                 p._lib_add_to_sheet(act, lambda cb: cb(scoped()), sc["label"], sc["label"])
@@ -1225,7 +1350,9 @@ class _QueueEditorLibraryExt:
             lead = self._lib_avatar_tile(int(chat["d"]), self._lib_chat_info(chat)[0], self.dp(48), True)
         p._collection_sheet(
        act, chat["n"], meta, play_next, add_to,
+       play=play_all,
        select=lambda: self._lib_select_all_menu(),
+       select_disabled=not self._lib_on_page("chat", key),
        exclude=lambda: p._exclude_from_queue(scoped() if sc else msgs, sc["label"] if sc else chat["n"]),
        extras=[
        (strings("rescan_this_chat"), strings("checks_for_new_songs_hold_for"), False, rescan, "", None,
@@ -1250,10 +1377,391 @@ class _QueueEditorLibraryExt:
        chat["n"], chat["n"],
        )
 
-    def _lib_chat_view(self, key):
+    def _lib_live_acc(self, chat):
+        a = int(chat.get("a", 0) or 0)
+        p = self.p
+        if p._acc_live(a):
+            return a
+        if int(chat.get("d", 0) or 0) > 0:
+            with tolerated():
+                return int(find_class("org.telegram.messenger.UserConfig").selectedAccount)
+        with tolerated():
+            p._lib_rebind(chat)
+            a = int(chat.get("a", 0) or 0)
+        return a if p._acc_live(a) else None
+
+    def _lib_on_chat(self, key):
+        if key is None:
+            return False
+        key = tuple(key)
+        st = self.lib_state
+        if st == ("chat", key):
+            return True
+        return bool(key[1] == 0 and st == ("friend", key[0])
+                    and self._lib_friend_tab(key[0]) in ("shared", "all"))
+
+    _FRIEND_TABS = ("all", "profile", "shared", "groups")
+
+    def _lib_friend_tab(self, uid):
+        """A friend's page always opens on All; a tab you pick only lasts for this visit."""
+        t = self.__dict__.setdefault("_ftab_now", {}).get(int(uid))
+        return t if t in self._FRIEND_TABS else "all"
+
+    def _lib_friend_tabs(self, uid):
+        cur = self._lib_friend_tab(uid)
+        chips = [{"title": strings("all"), "lead": None},
+                 {"title": strings("tab_profile_music"), "lead": None},
+                 {"title": strings("tab_shared_music"), "lead": None},
+                 {"title": strings("tab_group_music"), "lead": None}]
+        def pick(i):
+            self.__dict__.setdefault("_ftab_now", {})[int(uid)] = self._FRIEND_TABS[i]
+            self._lib_render()
+        self._chip_row(("ftab", uid), chips, self._FRIEND_TABS.index(cur), pick, fill=True)
+
+    def _lib_msg_added(self, m):
+        synth = self.p.__dict__.get("_pm_synth_keys", ())
+        try:
+            if (int(m.getId()), int(m.getDialogId())) in synth:
+                return int(m.getDocument().date)
+        except Exception:
+            pass
+        try:
+            return int(m.messageOwner.date)
+        except Exception:
+            return 0
+
+    def _lib_friend_all_merge(self, profile, shared, groups=()):
+        cache = self.__dict__.setdefault("_lib_all_cache", {})
+        sig = (id(profile), len(profile), id(shared), len(shared), len(groups), id(groups[0]) if groups else 0)
+        hit = cache.get(sig[:1] + sig[2:3])
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        items = []
+        for i, m in enumerate(profile):
+            if m is not None:
+                items.append((self._lib_msg_added(m), 0, i, m))
+        for i in range(min(len(shared), 2000)):
+            with tolerated():
+                m = shared[i]
+                if m is not None:
+                    items.append((self._lib_msg_added(m), 1, i, m))
+        for i, m in enumerate(groups):
+            if m is not None:
+                items.append((self._lib_msg_added(m), 2, i, m))
+        items.sort(key=lambda t: (-t[0], t[1], t[2]))
+        seen, out = set(), []
+        for _d, _s, _i, m in items:
+            did = None
+            with tolerated():
+                did = int(m.getDocument().id)
+            if did is not None:
+                if did in seen:
+                    continue
+                seen.add(did)
+            out.append(m)
+        cache[sig[:1] + sig[2:3]] = (sig, out)
+        return out
+
+    def _lib_group_state(self, uid):
+        return self.p.__dict__.setdefault("_fgrp", {}).get(int(uid))
+
+    def _lib_friend_group_start(self, uid, force=False):
+        """Looks for this user's music in the library's groups in the background (3 groups at a time)."""
+        from ..telegram_io import _FromUserFetcher
+        p, uid = self.p, int(uid)
+        states = p.__dict__.setdefault("_fgrp", {})
+        old = states.get(uid)
+        if old is not None and (old["active"] or old["todo"] or old["scan"] or (old["done"] and not force)):
+            return old  # still running (or finished): a re-render must never restart it
+        todo, seen = [], set()
+        for c in p._lib_data()["chats"]:
+            d = int(c["d"])
+            if d < 0 and d not in seen:  # channels never match: their posts have no individual sender
+                seen.add(d)
+                a = None
+                with tolerated():
+                    a = self._lib_live_acc(c)
+                if a is not None:
+                    todo.append((d, int(a)))
+        st = {"msgs": {}, "todo": todo, "total": len(todo), "n": 0, "active": 0, "done": False, "sig": None,
+              "out": [], "errors": {}, "scan": False, "rt": 0.0}
+        states[uid] = st
+        pkey = ("fgrp", uid)
+
+        def redraw():
+            st["tm"] = False
+            if self.lib_state != ("friend", uid):
+                return
+            count = len(self._lib_friend_group_msgs(uid))
+            if count != st.get("shown"):
+                st["shown"], st["rt"] = count, time.time()
+                self._lib_render()
+
+        def changed(found):
+            """A rebuild costs most of a second on a big page: at most one every 3s, and only for new tracks."""
+            if not found or self.lib_state != ("friend", uid) or st.get("tm"):
+                return
+            st["tm"] = True
+            wait = max(0.1, 3.0 - (time.time() - st["rt"]))
+            self.handler.postDelayed(self.Run(redraw), int(wait * 1000))
+
+        def pump():
+            while st["active"] < 3 and st["todo"]:
+                did, acc = st["todo"].pop(0)
+                st["active"] += 1
+                if did in p.__dict__.setdefault("_fgrp_nofilter", set()):  # the server refused this search before
+                    finished(did, None, "INPUT_FILTER_INVALID")
+                    continue
+                try:
+                    _FromUserFetcher(p, acc, did, uid, lambda tr, err, cn, d=did: finished(d, tr, err),
+                                     cap=1000).start()
+                except Exception as e:
+                    finished(did, None, str(e))
+            if not st["todo"] and not st["active"] and not st["scan"] and not st["done"]:
+                st["done"] = True
+                with tolerated():
+                    p._prog_end(pkey)
+                with tolerated():
+                    self._lib_friend_group_save(uid, st)
+                if self.lib_state == ("friend", uid) or self.lib_state == ("home", None):
+                    self._lib_render()
+
+        def finished(did, tracks, err=None):
+            st["active"] -= 1
+            st["n"] += 1
+            tracks = list(tracks or [])
+            st.get("pending", set()).discard(did)
+            if err and not tracks:  # the sender search was refused: fall back to the chat if it is already loaded
+                st["errors"][did] = str(err)
+                if "INPUT_FILTER_INVALID" in str(err).upper():
+                    p.__dict__.setdefault("_fgrp_nofilter", set()).add(did)  # permanent for this chat: ask once
+                crashlog.crumb("friend groups %d/%d: %s" % (uid, did, str(err)[:80]))
+                st["scan"] = int(st["scan"]) + 1
+
+                def cached(found, d=did):
+                    st["scan"] -= 1
+                    if found:
+                        st["msgs"][d] = found
+                    changed(bool(found))
+                    pump()
+                self._lib_friend_group_from_cache(uid, did, cached)
+            if tracks:
+                st["msgs"][did] = tracks
+            elif not err:
+                st["msgs"].pop(did, None)  # scanned fine and nothing there: drop what the stored copy seeded
+            with tolerated():
+                p._prog_set(pkey, st["n"], st["total"])
+            changed(bool(tracks))
+            pump()
+        if st["done"]:
+            return st
+
+        with tolerated():
+            p._prog_set(pkey, 0, st["total"])
+        with tolerated():
+            self._lib_friend_group_seed(uid, st, changed)
+        pump()
+        return st
+
+    def _lib_friend_group_seed(self, uid, st, changed):
+        """Show the tracks found by the last finished scan at once (resolved from the message cache / by id)
+        while the fresh scan runs; per-group results replace them as each group finishes."""
+        f = self._lib_friend(uid)
+        keys = [(int(a), int(b)) for a, b in ((f or {}).get("gk") or ())]
+        if not keys:
+            return
+        tracks = [{"i": k[0], "d": k[1]} for k in keys]
+
+        def got(msgs):
+            for m in msgs:
+                if m is None:
+                    continue
+                with tolerated():
+                    did = int(m.getDialogId())
+                    if did not in st["pending"]:
+                        continue  # that group already finished scanning: its fresh result wins
+                    st["seeded"].setdefault(did, []).append(m)
+            for did, lst in st["seeded"].items():
+                if did in st["pending"]:
+                    st["msgs"].setdefault(did, lst)
+            changed(bool(st["seeded"]))
+        st["pending"] = {d for d, _a in st["todo"]}
+        st["seeded"] = {}
+        def batch(at):
+            if at >= len(tracks) or self.p.__dict__.get("_fgrp", {}).get(uid) is not st:
+                return
+
+            def ready(msgs):
+                got(msgs)
+                self.handler.postDelayed(self.Run(lambda: batch(at + 30)), 16)
+            self.p._lib_resolve(self.act, tracks[at:at + 30], ready)
+        self.handler.post(self.Run(lambda: batch(0)))
+
+    def _lib_friend_group_save(self, uid, st):
+        """Remember what the scan found (count, minutes and message ids) so the card and the Groups tab
+        are filled again after a restart instead of reading 0."""
+        f = self._lib_friend(uid)
+        out = self._lib_friend_group_msgs(uid)
+        if f is None or (not out and st["errors"]):
+            return  # nothing found and some groups refused: keep the last good copy
+        f["gn"] = len(out)
+        f["gm"] = int(self._lib_message_minutes(out) or 0)
+        f["gk"] = [list(k) for k in (self.p._msg_key(m) for m in out[:600]) if k is not None]
+        f["gr"] = int(time.time())
+        self.p._lib_save()
+
+    def _lib_friend_group_from_cache(self, uid, did, done):
+        """This user's tracks from an already loaded group. Each message may come from disk, so the
+        chats are read one after another in slices of a few milliseconds per frame."""
+        jobs = self.__dict__.setdefault("_fgc_jobs", [])
+        jobs.append({"uid": int(uid), "did": int(did), "done": done, "i": 0, "out": [], "msgs": None})
+        if len(jobs) == 1:
+            self.handler.post(self.Run(self._lib_friend_group_step))
+
+    def _lib_friend_group_step(self):
+        jobs = self._fgc_jobs
+        job = jobs[0]
+        end = time.monotonic() + 0.006
+        n = 0
+        with tolerated():
+            if job["msgs"] is None:
+                job["msgs"] = self.p._chat_track_cache.get((job["did"], 0)) or ()
+            n = min(len(job["msgs"]), 1500)
+        while job["i"] < n and time.monotonic() < end:
+            i = job["i"]
+            job["i"] = i + 1
+            with tolerated():
+                m = job["msgs"][i]
+                if m is not None and int(getattr(m.messageOwner.from_id, "user_id", 0) or 0) == job["uid"]:
+                    job["out"].append(m)
+        if job["i"] >= n:
+            jobs.pop(0)
+            with tolerated():
+                job["done"](job["out"])
+        if jobs:
+            self.handler.postDelayed(self.Run(self._lib_friend_group_step), 16)
+
+    def _lib_friend_group_msgs(self, uid):
+        """This user's music from groups, newest first, one entry per file."""
+        st = self._lib_group_state(uid)
+        if st is None:
+            return []
+        sig = tuple((d, len(v)) for d, v in st["msgs"].items())
+        if st["sig"] == sig:
+            return st["out"]
+        items = []
+        for v in st["msgs"].values():
+            for i, m in enumerate(v):
+                if m is not None:
+                    items.append((self._lib_msg_added(m), i, m))
+        items.sort(key=lambda t: (-t[0], t[1]))
+        seen, out = set(), []
+        for _d, _i, m in items:
+            did = None
+            with tolerated():
+                did = int(m.getDocument().id)
+            if did is not None:
+                if did in seen:
+                    continue
+                seen.add(did)
+            out.append(m)
+        st["sig"], st["out"] = sig, out
+        return out
+
+    def _lib_friend_groups_view(self, friend):
+        """Music this user sent in the library's group chats (loaded in the background)."""
+        p = self.p
+        uid = int(friend.get("d", friend.get("id", 0)) or 0)
+        acc = int(friend.get("a", 0) or 0)
+        name = str(friend.get("n", strings("profile")))
+        self._lib_set_selection_context(("friend", uid))
+        st = self._lib_friend_group_start(uid)
+        busy = not st["done"]
+        msgs = self._lib_friend_group_msgs(uid)
+        meta = (self._lib_tracks_meta(len(msgs), self._lib_message_minutes(msgs)) if msgs
+                else strings("loading_tracks") if busy else strings("no_cached_tracks"))
+        self._lib_detail_header(name, meta,
+                                lambda: self._lib_go("home"),
+                                lambda: self._lib_friend_menu(uid),
+                                avatar_did=uid, avatar_acc=acc,
+                                sync_action=(lambda: self._lib_friend_rescan(uid, acc), lambda: not st["done"]))
+        self._lib_friend_tabs(uid)
+        if not msgs:
+            if busy:
+                self._lib_empty_loading_view(strings("loading_tracks"))
+            else:
+                err = next(iter((st.get("errors") or {}).values()), "")
+                self._lib_empty_state(strings("no_group_music_from_this_user") + ("\n\n(" + err + ")" if err else ""))
+            return
+        src = ("friend", uid)
+        self._lib_detail_actions(
+            lambda: p._lib_play_msgs(msgs, "play", name=name, source_key=src),
+            lambda: p._lib_play_msgs(msgs, "play", shuffle=True, name=name, source_key=src))
+
+        def row_at(i):
+            m = msgs[i]
+            on_click = lambda mm=m: p._lib_play_msgs(msgs, "play", start=p._msg_key(mm), name=name, source_key=src)
+            return m, None, on_click, (lambda mm=m: self._lib_track_menu(mm))
+        self._lib_render_track_rows(len(msgs), row_at)
+
+    def _lib_friend_all_view(self, friend):
+        p = self.p
+        uid = int(friend.get("d", friend.get("id", 0)) or 0)
+        acc = int(friend.get("a", 0) or 0)
+        name = str(friend.get("n", strings("profile")))
+        pkey, ckey = (acc, uid), (uid, 0)
+        self._lib_set_selection_context(("friend", uid))
+        profile = p._friend_track_cache.get(pkey)
+        shared = p._chat_track_cache.get(ckey)
+        if profile is None and pkey in self.__dict__.get("_lib_friend_failed", ()) \
+                and pkey not in getattr(self, "lib_friend_loading", ()):
+            profile = []
+        elif profile is None:
+            self._lib_fetch_friend_tracks(uid, self.act)
+        failed_keys = self.__dict__.setdefault("_lib_failed", set())
+        if shared is None and ckey in failed_keys and ckey not in self.lib_loading:
+            shared = []  # already tried and it came back empty/failed: don't refetch on every render
+        elif shared is None and ckey not in self.lib_loading:
+            self._lib_fetch_chat_tracks(ckey, self.act, lambda _f: None)
+        loading = (profile is None or (shared is None and
+                   (ckey in self.lib_loading or ckey in self.lib_streams)))
+        if shared is None and not loading:
+            shared = []
+        gst = self._lib_friend_group_start(uid)  # groups load in the background and join the list as they arrive
+        merged = None if loading else self._lib_friend_all_merge(profile, shared, self._lib_friend_group_msgs(uid))
+        meta = (self._lib_tracks_meta(len(merged), self._lib_message_minutes(merged))
+                if merged is not None else strings("loading_tracks"))
+        self._lib_detail_header(name, meta,
+       lambda: self._lib_go("home"),
+       lambda: self._lib_friend_menu(uid),
+       avatar_did=uid, avatar_acc=acc,
+       sync_action=(lambda: self._lib_friend_rescan(uid, acc),
+                    lambda: pkey in getattr(self, "lib_friend_loading", ()) or ckey in self.lib_loading
+                    or not gst["done"]))
+        self._lib_friend_tabs(uid)
+        if merged is None:
+            self._lib_empty_loading_view(strings("loading_tracks"))
+            return
+        src = ("friend", uid)
+        self._lib_detail_actions(
+       lambda: p._lib_play_msgs(merged, "play", name=name, source_key=src),
+       lambda: p._lib_play_msgs(merged, "play", shuffle=True, name=name, source_key=src),
+       )
+        if not merged:
+            self._lib_empty_state(strings("no_public_music_was_found_rescan"))
+            return
+        def row_at(i):
+            m = merged[i]
+            on_click = lambda mm=m: p._lib_play_msgs(
+          merged, "play", start=p._msg_key(mm), name=name, source_key=src)
+            on_more = lambda mm=m: self._lib_track_menu(mm)
+            return m, None, on_click, on_more
+        self._lib_render_track_rows(len(merged), row_at)
+
+    def _lib_chat_view(self, key, friend=None):
         p = self.p
         key = tuple(key)
-        chat = next((c for c in p._lib_data()["chats"] if (c["d"], c["t"]) == key), None)
+        chat = p._lib_chat_entry(key)
         if chat is None:
             self._lib_go("home")
             return
@@ -1267,6 +1775,9 @@ class _QueueEditorLibraryExt:
        time.time() - p.__dict__.setdefault("_lib_fresh", {}).get(("c",) + key, 0) > self._LIB_TTL:
             p._chat_track_cache.pop(key, None)
             cached = None
+        failed_keys = self.__dict__.setdefault("_lib_failed", set())
+        if cached is None and key in failed_keys and key not in self.lib_loading:
+            cached = []
         if cached is None and (stream is None or (
        stream.get("mode") == "initial" and key not in self.lib_loading)):
             if stream is None:
@@ -1301,11 +1812,26 @@ class _QueueEditorLibraryExt:
                     meta = self._lib_tracks_meta(len(msgs), self._lib_message_minutes(msgs))
         self._lib_detail_header(chat["n"], meta,
        lambda: self._lib_go("home"),
-       lambda: self._lib_chat_menu(key),
+       (lambda: self._lib_friend_menu(friend)) if friend else (lambda: self._lib_chat_menu(key)),
        avatar_did=chat["d"], avatar_acc=self._lib_chat_account(chat, None if stream is not None else msgs),
        sync_action=(lambda: self._lib_chat_rescan(key), lambda: key in self.lib_loading or key in self.lib_streams))
+        if friend:
+            self._lib_friend_tabs(friend)
         if msgs is None or (stream is not None and not msgs):
             self._lib_empty_loading_view(strings("loading_tracks"))
+            return
+        if not msgs and stream is None and friend is None and key not in self.lib_loading and (
+                key in p.__dict__.get("_lib_empty", ()) or key not in failed_keys):
+            def remove_empty():
+                d = p._lib_data()
+                snap = (list(d["chats"]), None)
+                p._lib_remove_chat(chat["d"], chat["t"])
+                self._lib_go("home")
+                self._lib_undo_list("chats", snap, strings("removed_n", chat["n"]))
+            self._lib_center_cta(("files_music", "msg_filled_data_music", "msg_music", "msg_media"),
+                                 strings("no_music_in_this_chat"),
+                                 strings("no_music_in_this_chat_text", self._lib_saved_split(chat)[0]),
+                                 strings("remove_from_library"), remove_empty)
             return
         shown = msgs
         self.lib_filter_label = None
@@ -1331,6 +1857,9 @@ class _QueueEditorLibraryExt:
        lambda: play_chat(),
        lambda: play_chat(shuffle=True),
        )
+        if not shown:
+            self._lib_empty_state(strings("no_music_in_this_chat"))
+            return
         def row_at(i):
             m = shown[i]
             on_click = lambda mm=m, idx=i: play_chat(start=p._msg_key(mm), _start_index=idx)
@@ -1385,11 +1914,12 @@ class _QueueEditorLibraryExt:
             error = None
             messages = []
             try:
-                input_user = p._pm_input_user(uid, int(friend.get("h", 0) or 0), acc)
-                docs = p._pm_get_saved_music(acc, input_user, lambda: False, lambda _t: None)
+                acc2, h2 = p._friend_ensure(friend)
+                input_user = p._pm_input_user(uid, h2, acc2)
+                docs = p._pm_get_saved_music(acc2, input_user, lambda: False, lambda _t: None)
                 for index, doc in enumerate(docs):
                     with tolerated():
-                        msg = p._pm_synthetic_music_message(acc, uid, doc, index)
+                        msg = p._pm_synthetic_music_message(acc2, uid, doc, index)
                         if msg is not None:
                             with tolerated():
                                 if not bool(msg.isMusic()):
@@ -1399,7 +1929,19 @@ class _QueueEditorLibraryExt:
                 error = str(e)
             def finish():
                 busy.discard(key)
+                if error == "FRIEND_LOGGED_OUT":
+                    self.__dict__.setdefault("_lib_friend_failed", set()).add(key)
+                    for fn in waiters.pop(key, []):
+                        with tolerated():
+                            fn([])
+                    if self.lib_state == ("friend", uid):
+                        self._lib_render()
+                    return
                 p._friend_track_cache[key] = messages if error is None else []
+                with tolerated():
+                    nk = (int(friend.get("a", 0) or 0), uid)
+                    if nk != key and error is None:
+                        p._friend_track_cache[nk] = messages
                 if error is None:
                     friend["r"] = int(time.time())
                     p.__dict__.setdefault("_lib_fresh", {})[("f",) + key] = time.time()
@@ -1419,7 +1961,19 @@ class _QueueEditorLibraryExt:
                 finish()
         threading.Thread(target=work, daemon=True).start()
 
+    def _lib_friend_forget_empty(self, uid):
+        with tolerated():
+            ff = self.__dict__.setdefault("_lib_friend_failed", set())
+            for k in [k for k in ff if int(k[1]) == int(uid)]:
+                ff.discard(k)
+        with tolerated():
+            self.__dict__.setdefault("_lib_failed", set()).discard((int(uid), 0))
+            self.p.__dict__.setdefault("_lib_empty", set()).discard((int(uid), 0))
+
     def _lib_friend_rescan(self, uid, acc):
+        self._lib_friend_forget_empty(uid)
+        self._lib_friend_group_start(uid, force=True)
+        self.p._friend_gate_reset(uid)
         self.p._friend_track_cache.pop((int(acc or 0), int(uid)), None)
         self._lib_fetch_friend_tracks(uid, self.act, force=True)
         self._lib_render()
@@ -1436,6 +1990,8 @@ class _QueueEditorLibraryExt:
         meta = (self._lib_tracks_meta(len(cached), self._lib_message_minutes(cached))
        if cached is not None else strings("profile_playlist"))
         def rescan():
+            self._lib_friend_forget_empty(uid)
+            p._friend_gate_reset(uid)
             p._friend_track_cache.pop((int(friend.get("a", 0) or 0), uid), None)
             self._lib_fetch_friend_tracks(uid, act, force=True)
             self._lib_render()
@@ -1455,7 +2011,10 @@ class _QueueEditorLibraryExt:
        lambda: self._lib_fetch_friend_tracks(uid, act, lambda found:
        p._lib_play_msgs(found, "next", name=name)),
        lambda: p._lib_add_to_sheet(act, lambda cb: self._lib_fetch_friend_tracks(uid, act, cb), name, name),
+       play=lambda: self._lib_fetch_friend_tracks(uid, act, lambda found:
+       p._lib_play_msgs(found, "play", name=name, source_key=("friend", uid))),
        select=lambda: self._lib_select_all_menu(),
+       select_disabled=not self._lib_on_page("friend", uid),
        exclude=lambda: p._exclude_from_queue(cached, name),
        extras=[
        p._share_playlist_opt(name, lambda cb: self._lib_fetch_friend_tracks(uid, act, cb)),
@@ -1477,6 +2036,28 @@ class _QueueEditorLibraryExt:
         acc = int(friend.get("a", 0) or 0)
         name = str(friend.get("n", strings("profile")))
         key = (acc, uid)
+        if not p._friend_gate(friend):
+            self._lib_set_selection_context(("friend", uid))
+            self._lib_detail_header(name, "", lambda: self._lib_go("home"),
+                                    lambda: self._lib_friend_menu(uid), avatar_did=uid, avatar_acc=acc,
+                                    sync_action=(lambda: self._lib_friend_rescan(uid, acc), lambda: False))
+            gs = p._friend_gate_state(uid)
+            if gs == "resolving":
+                self._lib_empty_loading_view(strings("friend_acct_checking"))
+            else:
+                self._lib_empty_state(strings("friend_acct_hint_" + ("unreachable" if gs == "unreachable" else "declined")))
+            return
+        tab = self._lib_friend_tab(uid)
+        self._lib_friend_group_start(uid)
+        if tab == "shared":
+            self._lib_chat_view((uid, 0), friend=uid)
+            return
+        if tab == "all":
+            self._lib_friend_all_view(friend)
+            return
+        if tab == "groups":
+            self._lib_friend_groups_view(friend)
+            return
         self._lib_set_selection_context(("friend", uid))
         msgs = p._friend_track_cache.get(key)
         busy_f = getattr(self, "lib_friend_loading", set())
@@ -1495,6 +2076,10 @@ class _QueueEditorLibraryExt:
        avatar_did=uid, avatar_acc=acc,
        sync_action=(lambda: self._lib_friend_rescan(uid, acc),
                     lambda: (int(acc or 0), int(uid)) in getattr(self, "lib_friend_loading", ()) or (int(acc or 0), int(uid)) not in p._friend_track_cache))
+        self._lib_friend_tabs(uid)
+        if msgs is None and key in self.__dict__.get("_lib_friend_failed", ()) and key not in busy_f:
+            self._lib_empty_state(strings("couldnt_load_this_profile_playlist"))  # tried once; rescan retries
+            return
         if msgs is None:
             self._lib_empty_loading_view(strings("loading_profile_playlist"))
             self._lib_fetch_friend_tracks(uid, self.act)
@@ -1504,7 +2089,7 @@ class _QueueEditorLibraryExt:
        lambda: p._lib_play_msgs(msgs, "play", shuffle=True, name=name, source_key=("friend", uid)),
        )
         if not msgs:
-            self._lib_hint(strings("no_public_music_was_found_rescan"))
+            self._lib_empty_state(strings("no_public_music_was_found_rescan"))
             return
         def row_at(i):
             m = msgs[i]
@@ -1523,7 +2108,7 @@ class _QueueEditorLibraryExt:
         self.lyr_sv.setVerticalScrollBarEnabled(False)
         self.lyr_col = LL(self.act)
         self.lyr_col.setOrientation(1)
-        self.lyr_col.setPadding(self.dp(20), self.dp(24), self.dp(20), self.dp(24))
+        self.lyr_col.setPadding(self.dp(8), self.dp(24), self.dp(8), self.dp(24))
         self.lyr_sv.addView(self.lyr_col, self.LP(-1, -2))
         page.addView(self.lyr_sv, FLP(-1, -1))
         self.lyr_status = self._text("", 14, self.c_sub, gravity=17)
@@ -1553,6 +2138,10 @@ class _QueueEditorLibraryExt:
         page.addView(btn, FLP(-2, -2, 81))
         self.lyr_btn = btn
         self.lyr_btn_vis = False
+        self.lyr_sel = set()
+        self.lyr_sel_mode = False
+        self._lyr_build_bar(page, FLP)
+        self._lyr_build_search(page, FLP)
         self.lyr_inset = None
         self.lyr_free = False
         self.lyr_touch = False
@@ -1575,5 +2164,6 @@ class _QueueEditorLibraryExt:
         self.lyr_stale = 0.0
         self.lyr_token = 0
         self.lyr_off = 0
-        self.lyr_cache = {}
+        from ..lyrics_live import store as _lyr_store
+        self.lyr_cache = _lyr_store(self.p)
         return page

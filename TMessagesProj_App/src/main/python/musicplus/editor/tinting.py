@@ -37,12 +37,67 @@ class _QueueEditorTinting:
     _tint_defer = None
     _tint_rect = None
     _tint_lvl = 0
+    _tint_nowalk = frozenset()
 
     def _wanted_colors(self):
         t = tint.current()
-        if t is None:
+        if t is None or tint.theme_driven():
             return self.base_accent, self.base_progress
         return t, t
+
+    _PAL_KEYS = ("c_bg", "c_item", "c_text", "c_sub", "c_line", "c_player_bg", "c_player_text",
+                 "c_player_sub", "c_player_button", "c_player_progress_bg")
+
+    def _theme_resync(self):
+        """Telegram's theme changed (Music Theme, day/night, the user's own switch): pull the whole
+        palette from it, not just the accent, and recolor the live tree in ONE pass.
+
+        Every palette color that moved becomes an old->new entry in the same map the artwork tint
+        uses, together with the accent/progress mixes over the old and new surfaces, so derived
+        colors (selection wash, dividers, tonal surfaces) follow too. The pass reuses the budgeted
+        animator, so it is cancel-safe: a newer resync or tint finishes the previous one first.
+        """
+        if getattr(self, "_cancelled", False) or getattr(self, "root", None) is None:
+            return
+        new = self._read_palette()
+        old = {k: getattr(self, k) for k in new}
+        acc_o, acc_n = old["c_accent"], new["c_accent"]
+        prog_o, prog_n = old["c_player_progress"], new["c_player_progress"]
+        moved = [k for k in self._PAL_KEYS if old[k] != new[k]]
+        if not moved and acc_o == acc_n and prog_o == prog_n:
+            return
+        if tint.theme_driven() or tint.current() is None:
+            want_a, want_p = acc_n, prog_n
+        else:
+            want_a, want_p = tint.current(), tint.current()
+        extra = {}
+
+        def add(o, n):
+            if (o & _M) == (n & _M):
+                return
+            extra[o & _M] = (None, 0.0, o, n, None)
+            extra[((o & 0xFFFFFF) | 0x26000000) & _M] = (None, 0.0, o, n, 0x26)
+
+        for k in moved:
+            add(old[k], new[k])
+        for bo, bn in ((old["c_item"], new["c_item"]), (old["c_bg"], new["c_bg"]),
+                       (old["c_player_bg"], new["c_player_bg"])):
+            for ao, an in ((acc_o, acc_n), (prog_o, prog_n)):
+                for t in _MIXES:
+                    add(_mix(bo, ao, t), _mix(bn, an, t))
+        for k in self._PAL_KEYS:
+            setattr(self, k, new[k])
+        self.base_accent, self.base_progress = acc_n, prog_n
+        g = getattr(self, "_glass", None)
+        if g is not None and not g.broken:
+            with tolerated():
+                g.retheme(self.c_bg, {self.tabs_row: self.c_item, self.mini_box: self.c_player_bg})
+        self._tint_finish()
+        tint.set_dur(170)
+        try:
+            self._retint(want_a, want_p, extra)
+        finally:
+            tint.set_dur(None)
 
     def _tint_poll(self):
         acc, prog = self._wanted_colors()
@@ -95,7 +150,7 @@ class _QueueEditorTinting:
         elif self._tint_defer is st:
             self._tint_defer = None
 
-    def _retint(self, acc, prog):
+    def _retint(self, acc, prog, extra=None):
         self._tint_finish()
         try:
             mode = int(self.p.get_setting("queue_tint_anim", 0))
@@ -113,11 +168,14 @@ class _QueueEditorTinting:
             for base in (self.c_item, self.c_bg, self.c_player_bg):
                 for t in _MIXES:
                     mp[_mix(base, o, t) & _M] = (base, t, o, n, None)
+        if extra:
+            mp.update(extra)
         self.c_accent, self.c_player_progress = acc, prog
         self.c_sel = _mix(self.c_item, acc, 0.18)
         anim, deferred = [], []
         self._tint_prios = self._tint_roots()
         self._tint_skip = self._tint_hashes(list(getattr(self, "tab_btns", {}).values()))
+        self._tint_nowalk = set()
         t_walk = time.monotonic()
         with tolerated():
             self._walk_tint(self.root, mp, anim, deferred, _P_REST)
@@ -247,6 +305,10 @@ class _QueueEditorTinting:
             deferred.append(v)
             return
         grp = hasattr(v, "getChildCount")
+        if grp and self._tint_nowalk:
+            with tolerated():
+                if int(v.hashCode()) in self._tint_nowalk:
+                    return
         if grp:
             with tolerated():
                 hp = self._tint_prios.get(int(v.hashCode()))

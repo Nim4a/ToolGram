@@ -1,3 +1,4 @@
+import json
 import random
 import threading
 import time
@@ -52,14 +53,24 @@ class _PluginPlaylists:
         t.start()
 
 
+    _DEAD_ERRS = ("CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_FORBIDDEN", "CHAT_ID_INVALID",
+                  "PEER_ID_INVALID", "USER_BANNED_IN_CHANNEL", "CHANNEL_BANNED", "AUTH_KEY_UNREGISTERED",
+                  "SESSION_REVOKED", "USER_DEACTIVATED")
+
     def _server_probe(self, msg):
         acc, did, mid = int(msg.currentAccount), int(msg.getDialogId()), int(msg.getId())
+        # The account that owned this track is logged out: it can never be downloaded.
+        with tolerated():
+            if not bool(_jc("org.telegram.messenger.UserConfig").getInstance(acc).isClientActivated()):
+                return "removed"
         MCtl = _jc("org.telegram.messenger.MessagesController").getInstance(acc)
         channel = False
         if did < 0:
             chat = MCtl.getChat(-did)
             if chat is None:
                 return None
+            if _avail.lost_access(chat):
+                return "removed"
             channel = bool(_jc("org.telegram.messenger.ChatObject").isChannel(chat))
         if channel:
             req = _jc("org.telegram.tgnet.TLRPC$TL_channels_getMessages")()
@@ -76,7 +87,12 @@ class _PluginPlaylists:
         except Exception:
             req.id.add(jclass("java.lang.Integer")(int(mid)))
         res, err = self._pm_rpc(acc, req, lambda: False, timeout=15.0, retries=0)
-        if err is not None or res is None:
+        if err is not None:
+            # Left the chat / lost access: the server refuses, the file can never be fetched.
+            if any(e in str(err).upper() for e in self._DEAD_ERRS):
+                return "removed"
+            return None
+        if res is None:
             return None
         try:
             lst = res.messages
@@ -107,11 +123,55 @@ class _PluginPlaylists:
             return doc is None or _avail._name(doc).lower().endswith("documentempty")
         return False
 
+    def _dead_msg(self, m):
+        """A resolved track whose file can't be fetched any more (left private chat, logged-out account,
+        confirmed removed) and isn't on disk. The library treats it exactly like a track that can't be
+        resolved: ghost row with the Unavailable label, no cover, dropped from playlists."""
+        if m is None:
+            return False
+        try:
+            k = _avail.key_of(m)
+            if k is None or _avail.has_local_copy(m):
+                return False
+            if k in _avail.removed or _avail.inaccessible(m):
+                self._msg_missing.add(k)
+                return True
+        except Exception:
+            pass
+        return False
+
+    _UNAVAIL_KEY = "unavail_v1"
+    _UNAVAIL_TTL = 14 * 86400
+    _UNAVAIL_MAX = 400
+
+    def _removed_load(self):
+        """Tracks found unreachable stay marked across restarts (for two weeks, then they're re-checked)."""
+        raw = self.get_setting(self._UNAVAIL_KEY, "") or "{}"
+        d = json.loads(raw)
+        now = time.time()
+        self._removed_ts = {}
+        for s, ts in d.items():
+            mid, did = s.split(":")
+            if now - float(ts) < self._UNAVAIL_TTL:
+                _avail.removed.add((int(mid), int(did)))
+                self._removed_ts[s] = float(ts)
+
+    def _removed_save(self):
+        with tolerated():
+            ts = self.__dict__.setdefault("_removed_ts", {})
+            for mid, did in list(_avail.removed):
+                ts.setdefault("%d:%d" % (mid, did), time.time())
+            if len(ts) > self._UNAVAIL_MAX:
+                for s in sorted(ts, key=ts.get)[:len(ts) - self._UNAVAIL_MAX]:
+                    ts.pop(s, None)
+            self.set_setting(self._UNAVAIL_KEY, json.dumps(ts, separators=(",", ":")))
+
     def _mark_media_removed(self, msg):
         k = _avail.key_of(msg)
         if k is None or k in _avail.removed:
             return
         _avail.removed.add(k)
+        self._removed_save()
         with tolerated():
             if self._is_loading(msg):
                 self._cancel_load(msg)
@@ -183,7 +243,9 @@ class _PluginPlaylists:
                         return
                     if res is False:
                         param.setResult(False)
-                        plugin._notify_once(strings("offline_mode_no_more_downloaded_tracks"))
+                        explicit = getattr(plugin, "_offline_why", "end") == "explicit"
+                        plugin._notify_once(strings("offline_mode_track_not_downloaded" if explicit
+                                                    else "offline_mode_no_more_downloaded_tracks"))
                         return
                     param.args[0] = res
                     plugin._offline_fix = True
@@ -476,18 +538,40 @@ class _PluginPlaylists:
                 if u:
                     self._hooks.extend(u if isinstance(u, list) else [u])
 
-    def _sync_order_to(self, mc, msg):
+    def _sync_order_to(self, mc, msg, hint=None, again=False):
         with tolerated():
             playlist = self._get_playlist(mc)
             if playlist is None or msg is None:
                 return
-            idx = self._index_of(playlist, int(msg.getId()), int(msg.getDialogId()))
+            mid, did = int(msg.getId()), int(msg.getDialogId())
+            idx = -1
+            n = int(playlist.size())
+            for c in hint or ():
+                if 0 <= c < n:
+                    m = playlist.get(c)
+                    if m is not None and int(m.getId()) == mid and int(m.getDialogId()) == did:
+                        idx = c
+                        break
+            if idx < 0:
+                idx = self._index_of(playlist, mid, did)
             if idx < 0:
                 return
             shuffle_on, _ = self._read_order()
             self._set_int_field(mc, "currentPlaylistNum", idx)
             if shuffle_on:
+                if again and self._shuffle_head_is(mc, mid, did):
+                    return
                 self._rebuild_shuffle(mc, playlist)
+
+    def _shuffle_head_is(self, mc, mid, did):
+        try:
+            sp = get_private_field(mc, "shuffledPlaylist")
+            if sp is None or int(sp.size()) == 0:
+                return False
+            m = sp.get(int(sp.size()) - 1 if self._shuffle_step() < 0 else 0)
+            return m is not None and int(m.getId()) == mid and int(m.getDialogId()) == did
+        except Exception:
+            return False
 
     def _finish_bulk_edit(self, mc, playlist):
         shuffle_on, _ = self._read_order()
@@ -869,10 +953,40 @@ class _PluginPlaylists:
         if unhooks:
             self._hooks.extend(unhooks if isinstance(unhooks, list) else [unhooks])
 
+    def _make_instant_tap_hook(self):
+        plugin = self
+        class InstantTapHook(MethodHook):
+            def before_hooked_method(self, param):
+                with tolerated():
+                    if not param.args or getattr(plugin, "_allow_remote", False) or getattr(plugin, "_lib_bypass", False):
+                        return
+                    msg = param.args[0]
+                    ed = getattr(plugin, "_editor", None)
+                    if msg is None or ed is None or not msg.isMusic():
+                        return
+                    k = ed._key(msg)
+                    if k is None or k == ed.__dict__.get("_pick_key"):
+                        return
+                    ed._pick_show(msg)
+                    def stale(k=k):
+                        with tolerated():
+                            if ed.__dict__.get("_pick_key") == k:
+                                ed._pick_clear()
+                                ed._mini_update()
+                    run_on_ui_thread(stale, 900)
+        return InstantTapHook()
+
     def _install_hooks(self):
         MediaController = find_class("org.telegram.messenger.MediaController")
         if MediaController is None:
             return
+        with tolerated():
+            self._install_scope_memo()
+        tap_unhooks = self.hook_all_methods(
+       MediaController, "playMessage", self._make_instant_tap_hook()
+       )
+        if tap_unhooks:
+            self._hooks.extend(tap_unhooks if isinstance(tap_unhooks, list) else [tap_unhooks])
         tap_unhooks = self.hook_all_methods(
        MediaController, "playMessage", self._make_outside_queue_play_hook()
        )

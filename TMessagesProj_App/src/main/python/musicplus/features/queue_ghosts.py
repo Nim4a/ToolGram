@@ -29,8 +29,16 @@ class _PluginQueueGhosts:
         resolver = self._resolver
 
         def begin():
-            have = [cache.get(k) for k in keys]
-            have = [m for m in have if m is not None]
+            cands = [cache.get(k) for k in keys]
+            cands = [m for m in cands if m is not None]
+            big = len(cands) >= 128
+            if big:
+                # checking every file on disk would stall the UI before the first note: only the tapped track
+                # is checked here, the queue builder drops dead ones from its worker thread
+                am = cache.get(want)
+                have = cands if am is None or not self._dead_msg(am) else [m for m in cands if m is not am]
+            else:
+                have = [m for m in cands if not self._dead_msg(m)]
             if not have:
                 self._queue_expected_count = None
                 self._pick_forget()
@@ -38,25 +46,31 @@ class _PluginQueueGhosts:
                 self._bulletin(strings("couldnt_load_those_tracks_check_your") if failed
                                else strings("those_tracks_arent_available_any_more"), error=True)
                 return
-            anchor = want if cache.get(want) is not None else self._msg_key(have[0])
+            am = cache.get(want)
+            anchor = want if (am is not None and any(m is am for m in have)) else self._msg_key(have[0])
             self._qghost = None
             self._lib_play_msgs(have, mode, anchor, shuffle, name, source_key=source_key, _jump_tried=True)
             idx = keys.index(anchor) if anchor in keys else 0
             rest = [k for k in keys[idx + 1:] + keys[:idx] if k not in cache and k not in missing]
             gone = sum(1 for k in keys if k in missing)
-            if gone:
-                self._bulletin(strings("n_tracks_unavailable_deleted_or_too", gone))
+            if gone:  # news about the rest of the list can wait until the song is going
+                self._post(lambda g=gone: self._bulletin(strings("n_tracks_unavailable_deleted_or_too", g)), 3000)
             if rest:
                 self._qghost = {"order": keys, "pending": {k: tmap[k] for k in rest},
                                 "anchor": anchor, "gone": 0}
-                resolver.request_tracks([tmap[k] for k in rest])
-                self._ghost_ui(False)
+
+                def later():
+                    if self._qghost is None:
+                        return
+                    resolver.request_tracks([tmap[k] for k in rest])
+                    self._ghost_ui(False)
+                self._post(later, 600)
             else:
                 self._queue_expected_count = None
 
         if cache.get(want) is None and want not in missing:
             self._bulletin(strings("loading_songs"))
-            resolver.request_tracks([tmap[want]], on_done=begin)
+            resolver.request_tracks([tmap[want]], on_done=begin, front=True)
         else:
             begin()
 

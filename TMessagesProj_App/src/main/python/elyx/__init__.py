@@ -1,15 +1,87 @@
 """Minimal elyx compatibility module for Music+ bundled in ToolGram."""
 import json
 import os
+import pkgutil
 from java import jclass
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_ASSETS_DIR = os.path.join(_HERE, "assets")
 
 with open(os.path.join(_HERE, "_metainfo.json"), "r", encoding="utf-8") as _f:
     metainfo = json.load(_f)
 
 with open(os.path.join(_HERE, "_strings.json"), "r", encoding="utf-8") as _f:
     _ALL_STRINGS = json.load(_f)
+
+
+class _AssetEntry:
+    def __init__(self, key: str):
+        self.key = str(key).lstrip("/\\")
+        self._bytes = None
+        self._path = None
+
+    def content_bytes(self) -> bytes:
+        if self._bytes is not None:
+            return self._bytes
+        disk_path = os.path.join(_ASSETS_DIR, self.key)
+        if os.path.isfile(disk_path):
+            with open(disk_path, "rb") as f:
+                self._bytes = f.read()
+                return self._bytes
+        data = pkgutil.get_data("elyx", f"assets/{self.key}")
+        if data is None:
+            raise FileNotFoundError(f"elyx asset not found: {self.key}")
+        self._bytes = data
+        return self._bytes
+
+    @property
+    def path_str(self) -> str:
+        if self._path is not None and os.path.isfile(self._path):
+            return self._path
+        disk_path = os.path.join(_ASSETS_DIR, self.key)
+        if os.path.isfile(disk_path):
+            self._path = disk_path
+            return self._path
+        data = self.content_bytes()
+        try:
+            ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+            base = str((ctx.getCacheDir() or ctx.getFilesDir()).getAbsolutePath())
+        except Exception:
+            base = _HERE
+        cache_dir = os.path.join(base, "musicplus_assets")
+        os.makedirs(cache_dir, exist_ok=True)
+        out = os.path.join(cache_dir, os.path.basename(self.key))
+        if not os.path.isfile(out) or os.path.getsize(out) != len(data):
+            tmp = out + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, out)
+        self._path = out
+        return self._path
+
+
+class _Assets:
+    def __init__(self):
+        self._cache = {}
+
+    def __getitem__(self, key: str) -> _AssetEntry:
+        k = str(key)
+        ent = self._cache.get(k)
+        if ent is None:
+            ent = _AssetEntry(k)
+            self._cache[k] = ent
+        return ent
+
+    def get(self, key: str, default=None):
+        try:
+            ent = self[key]
+            ent.content_bytes()
+            return ent
+        except Exception:
+            return default
+
+
+assets = _Assets()
 
 
 class _Strings:

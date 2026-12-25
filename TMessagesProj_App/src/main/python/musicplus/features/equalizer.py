@@ -19,7 +19,7 @@ class _PluginEqualizer:
         eq = getattr(self, "_eq", None)
         if eq is None or not eq.alive:
             return
-        for delay in (0, 300, 1200):
+        for delay in (0, 300, 1200, 3000):
             run_on_ui_thread(eq.sync, delay)
 
     def _eq_sync(self):

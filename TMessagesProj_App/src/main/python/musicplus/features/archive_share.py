@@ -17,13 +17,17 @@ from ..safe import report_exception, tolerated
 from ..sheets import _jc
 from elyx import strings
 
+# Destination-side failures: nothing can be forwarded at all, so stop.
 _FATAL = (
     "CHAT_WRITE_FORBIDDEN",
     "CHAT_ADMIN_REQUIRED",
+    "CANCELLED",
+)
+# Could be the source chat (private / left / banned): only that source's tracks fail, carry on with the rest.
+_SOURCE_LOST = (
     "USER_BANNED_IN_CHANNEL",
     "USER_NOT_PARTICIPANT",
     "CHANNEL_PRIVATE",
-    "CANCELLED",
 )
 
 _MC = "org.telegram.messenger.MessagesController"
@@ -222,6 +226,11 @@ class _PluginArchiveShare:
             if err is not None:
                 if any(code in err for code in _FATAL):
                     return err
+                if any(code in err for code in _SOURCE_LOST):
+                    errs[err[:40]] = errs.get(err[:40], 0) + len(chunk)
+                    count["n"] += len(chunk)
+                    push(strings("forwarded_n_of_n_tracks", count["n"], total), count["n"], total)
+                    return None
                 if len(chunk) > 1 and "RESTRICTED" not in err:
                     mid = len(chunk) // 2
                     return run(source, chunk[:mid]) or run(source, chunk[mid:])
@@ -305,7 +314,10 @@ class _PluginArchiveShare:
             finish(None, strings("archive_forward_failed", "0"), True)
             return
         stats = dict(getattr(self, "_share_stats", None) or {})
-        stats.update(out=len(doc["tracks"]), skipped=skipped, errs=dict(getattr(self, "_share_errs", None) or {}), uniq=len({_key(t) for t in tracks}))
+        errs = dict(getattr(self, "_share_pre", None) or {})
+        for code, n in dict(getattr(self, "_share_errs", None) or {}).items():
+            errs[code] = errs.get(code, 0) + n
+        stats.update(out=len(doc["tracks"]), skipped=skipped, errs=errs, uniq=len({_key(t) for t in tracks}))
         self._share_stats = stats
         finish(doc)
 
@@ -384,7 +396,7 @@ class _PluginArchiveShare:
                 for code, n in (st.get("errs") or {}).items():
                     if "RESTRICTED" in code:
                         blocked += n
-                    elif any(k in code for k in ("INVALID", "NO_ID", "NOT_FOUND", "PRIVATE", "NOT_PARTICIPANT")):
+                    elif any(k in code for k in ("INVALID", "NO_ID", "NOT_FOUND", "PRIVATE", "NOT_PARTICIPANT", "BANNED")):
                         missing += n
                 blocked = min(blocked, gone)
                 missing = min(missing, gone - blocked)

@@ -6,6 +6,8 @@ from elyx import strings
 from ..helpers import _LIB_DYN, _argb, _http_stream, _http_text, _profile_music_icons, _rd_index
 from ..android import _cls, _layoutchg_proxy, _mix, _seek_proxy
 from ..safe import tolerated
+from .. import artbg as _artbg
+from .. import icons as _ic
 
 
 class _QueueEditorHeaderSelect:
@@ -16,7 +18,7 @@ class _QueueEditorHeaderSelect:
     def _update_title(self):
         self._update_offline_icon()
         with tolerated():
-            self.main_header.setVisibility(8 if self.tab == "library" and self.lib_state[0] != "home" else 0)
+            self.main_header.setVisibility(8 if self._lib_tab() and self._lib_is_detail() else 0)
         self._lib_progress_refresh()
         if self.tab != "queue":
             self.title_overline.setVisibility(8)
@@ -27,25 +29,37 @@ class _QueueEditorHeaderSelect:
             self.title.setText(strings("n_selected", len(self.sel)))
             self._update_hdr_decor(False)
         else:
-            count = len([m for m in self.items if m is not None])
-            build = getattr(self.p, "_queue_build_state", None)
-            if build is not None and build.get("token") == getattr(self.p, "_queue_build_token", None):
-                with tolerated():
-                    count = max(count, int(build.get("total", count)))
-            with tolerated():
-                count = max(count, int(getattr(self.p, "_queue_hydration_expected", 0) or 0),
-             int(getattr(self.p, "_queue_expected_count", 0) or 0))
-            open_total = bool(getattr(self.p, "_queue_hydration_open", False)) and not self.ghost
+            count, overline = self._queue_overline()
             if not count:
                 self.title_overline.setVisibility(8)
                 self.title.setText(strings("queue"))
                 self._update_hdr_decor(False)
                 return
             self.title_overline.setVisibility(0)
-            self.title_overline.setText(strings("n_n_n_tracks_from", "", count, '+' if open_total else ''))
+            self.title_overline.setText(overline)
             queue_name = self._queue_detail_name()
             self.title.setText(queue_name)
             self._update_hdr_decor(True)
+
+    def _queue_overline(self):
+        """(track count, "3/25 FROM") from the queue itself, whichever tab the editor shows."""
+        count = len([m for m in self.items if m is not None])
+        build = getattr(self.p, "_queue_build_state", None)
+        if build is not None and build.get("token") == getattr(self.p, "_queue_build_token", None):
+            with tolerated():
+                count = max(count, int(build.get("total", count)))
+        with tolerated():
+            count = max(count, int(getattr(self.p, "_queue_hydration_expected", 0) or 0),
+         int(getattr(self.p, "_queue_expected_count", 0) or 0))
+        open_total = bool(getattr(self.p, "_queue_hydration_open", False)) and not self.ghost
+        if not count:
+            return 0, ""
+        plus = "+" if open_total else ""
+        pos = self._playing_pos()
+        if pos < 0:
+            return count, strings("n_n_n_tracks_from", "", count, plus)
+        # LTR isolate: keeps "3/25" in order inside right-to-left text
+        return count, strings("n_n_n_tracks_from", "\u2066%d/" % (pos + 1), count, plus + "\u2069")
 
     _CHAT_KIND_KEYS = {"Topic": "kind_topic", "Group": "kind_group", "Channel": "kind_channel", "Forum": "kind_forum",
     "Saved Messages": "saved_messages", "Bot": "kind_bot", "Private chat": "kind_private_chat"}
@@ -81,7 +95,7 @@ class _QueueEditorHeaderSelect:
         try:
             if head == "playlist" and len(scope) >= 2 and scope[1] == "profile":
                 acc = int(p._chat_account(None, None) or 0)
-                return int(p._me(acc)), acc, prof
+                return None, acc, prof  # own profile playlist: icon only, no avatar of myself
             if head in ("playlist", "library") and len(scope) >= 2:
                 nm = ""
                 if head == "playlist":
@@ -99,6 +113,8 @@ class _QueueEditorHeaderSelect:
                 fr = self._lib_friend(uid)
                 if fr is not None:
                     acc = int(fr.get("a", 0) or 0)
+                if self._lib_is_saved(uid, acc):
+                    return None, acc, prof
                 return uid, acc, prof
             if head == "artist" and len(scope) >= 2:
                 if len(scope) >= 3 and scope[2] is not None:
@@ -144,12 +160,14 @@ class _QueueEditorHeaderSelect:
             else:
                 av = find_class("org.telegram.ui.Components.BackupImageView")(self.act)
                 av.setRoundRadius(sz // 2)
-                if did is not None and self._lib_set_chat_avatar(av, did, acc):
+                if did is not None and self._lib_is_saved(did, acc):
+                    self._hdr_put(self._lib_avatar_tile(did, acc, sz))
+                elif did is not None and self._lib_set_chat_avatar(av, did, acc):
                     self.hdr_avatar_box.addView(av, _cls("android.widget.FrameLayout$LayoutParams")(-1, -1))
                     self.hdr_avatar_box.setVisibility(0)
                 else:
                     self.hdr_avatar_box.setVisibility(8)
-            rid = self._res(*icons) if icons else 0
+            rid = 0  # no chat type icon: it crowded the end of the name
             if rid:
                 self.hdr_type.setImageResource(int(rid))
                 self.hdr_type.setColorFilter(self.c_sub)
@@ -319,6 +337,8 @@ class _QueueEditorHeaderSelect:
     def _row_click(self, m):
         if self.sel_mode:
             self._toggle_sel(m)
+        elif self._key(m) != self.playing_key and self._dl_state(m, refresh=True) == 3:
+            self.p._unavail_track_dialog(None, m, None, queue=self)
         elif self._key(m) == self.playing_key:
             self._mini_toggle()
         else:
@@ -433,13 +453,18 @@ class _QueueEditorHeaderSelect:
         self.p._save_to_music(items)
 
     def _after_close(self, fn):
+        self._over_full = False  # really closing: the sheet must not come back
+        with tolerated():
+            st = self._lyr_full
+            if st:  # the fullscreen page sits above everything: it would cover the chat / picker that opens next
+                st["dlg"].dismiss()
         with tolerated():
             self.dialog.dismiss()
         self.handler.postDelayed(self.Run(fn), 150)
 
     def _track_menu(self, m, queue_row=False):
         if queue_row:
-            self.p._show_queue_track_menu(m, editor=self)
+            self.p._show_queue_track_menu(m, editor=self, selectable=True)
             return
         extras = [
        (strings("open_telegrams_player"), strings("the_built_in_full_player"), False, self._menu_tg_player),
@@ -556,6 +581,11 @@ class _QueueEditorHeaderSelect:
         lead.setAlpha(a)
 
     def _on_track_changed(self):
+        with tolerated():
+            if self.tab == "queue" and not self.sel_mode:
+                text = self._queue_overline()[1]
+                if text:
+                    self.title_overline.setText(text)
         new = self._playing_pos()
         if new >= 0 and not (self.win_start <= new < self.win_end):
             self.queue_lazy_ready = False
@@ -563,8 +593,15 @@ class _QueueEditorHeaderSelect:
             self._snap_to_playing_predraw()
             self.handler.postDelayed(self.Run(self._scroll_to_playing), 70)
             return
-        for i in list(self.row_refs.keys()):
-            self._style_row(i, new)
+        old = self._styled_playing
+        if old is not None and (old < 0 or old in self.row_refs) \
+                and (new < 0 or new in self.row_refs):
+            for i in {old, new}:
+                if i >= 0:
+                    self._style_row(i, new)
+        else:
+            for i in list(self.row_refs.keys()):
+                self._style_row(i, new)
         self._styled_playing = new
 
     def _play(self, m):
@@ -572,21 +609,63 @@ class _QueueEditorHeaderSelect:
         if getattr(self.p, "_closed", None) is not None:
             with tolerated():
                 self.p._rs_reopen_closed(play=False)
+        hint = None
         try:
+            pos = self.key_index.get(self._key(m), -1)
+            n = len(self.items)
+            if pos >= 0:
+                hint = (pos, n - 1 - pos)
+        except Exception:
+            hint = None
+        try:
+            with tolerated():
+                self._pick_show(m)
+            with tolerated():
+                self._pick_rows(m)
+            self._ensure_queue(m)
             self.p._allow_remote = True
             try:
-                mc.playMessage(m)
+                ok = mc.playMessage(m)
             finally:
                 self.p._allow_remote = False
-            self.p._sync_order_to(mc, m)
-            self.handler.postDelayed(self.Run(lambda: self.p._sync_order_to(mc, m)), 200)
             self.playing_key = self._key(m)
+            self._pick_clear()
+            with tolerated():
+                self._mini_update()
             self._on_track_changed()
+            if ok is False:
+                self._nudge_update()
+                return
+            self.handler.post(self.Run(lambda: self.p._sync_order_to(mc, m, hint)))
+            self.handler.postDelayed(self.Run(lambda: self.p._sync_order_to(mc, m, hint, True)), 200)
             self._nudge_update()
         except Exception:
+            self._pick_clear()
+            with tolerated():
+                self._mini_update()
             self.p._bulletin(strings("could_not_play_that_track"), error=True)
 
+    def _pick_rows(self, m):
+        k = self._key(m)
+        new = self.key_index.get(k, -1)
+        if new < 0:
+            return
+        if k == self.playing_key:
+            self._paused = False
+            if new in self.row_refs:
+                self._style_row(new, new)
+            self._styled_playing = new
+            return
+        old = self._styled_playing
+        self._paused = False
+        for i in {old, new}:
+            if i is not None and i >= 0 and i in self.row_refs:
+                self._style_row(i, new)
+        self._styled_playing = new
+
     def _res(self, *names):
+        if names and str(names[0]).startswith("mp:"):
+            return 1  # a built-in icon (see _glyph_icon), not a drawable id
         with tolerated():
             r = self.act.getResources()
             pkg = self.act.getPackageName()
@@ -615,9 +694,26 @@ class _QueueEditorHeaderSelect:
         handle.setFocusable(True)
         return handle
 
+    def _eq_bars_bitmap(self):
+        pass
+        bmp = self.__dict__.get("_eq_bars_bmp")
+        if bmp is None:
+            from .. import brand
+            raw = brand.icon64_bytes()
+            bmp = _cls("android.graphics.BitmapFactory").decodeByteArray(raw, 0, len(raw))
+            self._eq_bars_bmp = bmp
+        return bmp
+
     def _glyph_icon(self, names, tint, pad=9, size=24, bold=False):
         iv = _cls("android.widget.ImageView")(self.act)
-        iv.setImageResource(int(self._res(*names)))
+        if names and str(names[0]).startswith("mp:"):
+            iv.setImageBitmap(_ic.bitmap(str(names[0])[3:]))
+        elif names and names[0] == "mp_eq_bars":
+            iv.setImageResource(int(self._res(*getattr(self, "_TUNE_ICONS", ("msg_customize", "msg_filter", "msg_settings", "ic_ab_settings")))))
+        elif names and "files_music" in names:
+            iv.setImageBitmap(self._eq_bars_bitmap())
+        else:
+            iv.setImageResource(int(self._res(*names)))
         iv.setColorFilter(tint)
         iv.setPadding(self.dp(pad), self.dp(pad), self.dp(pad), self.dp(pad))
         return iv
@@ -684,7 +780,7 @@ class _QueueEditorHeaderSelect:
             if iv is None or m is None:
                 return
             with tolerated():
-                iv.setVisibility(0 if self._key(m) in keys else 8)
+                iv.setVisibility(0 if self.p._is_track_liked(m) else 8)
         for refs in list(getattr(self, "lib_track_rows", {}).values()):
             dl = refs.get("dl")
             upd(refs.get("liked"), dl.get("m") if dl else None)
@@ -769,6 +865,8 @@ class _QueueEditorHeaderSelect:
             self.cover.setScaleType(_cls("android.widget.ImageView$ScaleType").CENTER_CROP)
             self.cover_biv = False
         cov.addView(self.cover, FLP(-1, -1))
+        if self.cover_biv:
+            _artbg.bind(self.cover, cov, cbg)
         cover_click = self.Click(lambda v: self._show_cover_large())
         cov.setOnClickListener(cover_click)
         self.cover.setOnClickListener(cover_click)
@@ -932,6 +1030,7 @@ class _QueueEditorHeaderSelect:
             ctl.addView(l, FLPc(-2, self.dp(60), g))
             return l
         left, mid, right = grp(8388611), grp(17), grp(8388613)
+        self.mini_mid = mid
         tgt = [left]
         def cell(view, w, h, weight=0.0, gap=0):
             c = LL(act)
@@ -987,11 +1086,14 @@ class _QueueEditorHeaderSelect:
         ctl_lp.setMargins(-self.dp(6), 0, -self.dp(6), 0)
         box.addView(ctl, ctl_lp)
         self.mini_ctl = ctl
+        with tolerated():  # narrow screens: re-fit the settings pill whenever the control row is (re)measured
+            ctl.addOnLayoutChangeListener(_layoutchg_proxy()(self._pill_refit))
         blp = LP(-1, -2)
         blp.setMargins(self.dp(10), self.dp(8), self.dp(10), 0)
         root.addView(box, blp)
         self.mini_box = box
         box.setOnTouchListener(self._hold(self._mini_gesture()))
+        self._tip_later("mini", box, strings("tip_mini"))
         self._mini_e = 1.0
         self._mini_anim = None
         try:
@@ -1004,20 +1106,44 @@ class _QueueEditorHeaderSelect:
             with tolerated():
                 self.handler.postDelayed(self.Run(self._mini_capture), 500)
 
+    def _tip_later(self, key, anchor, text):
+        """Points out a gesture once, ever, with Telegram's own bulletin (the native label at the bottom)."""
+        p = self.p
+        skey = "tip_%s_seen" % key
+        with tolerated():
+            if bool(p.get_setting(skey, False)):
+                return
+        def go():
+            with tolerated():
+                if bool(p.get_setting(skey, False)) or self._lyr_full or getattr(self, "_mini_hid", False):
+                    return
+                if not bool(anchor.isShown()):
+                    return
+                b = self._bulletin_factory().createSimpleBulletin(
+                    int(find_class("org.telegram.messenger.R$raw").info), str(text))
+                b.show()
+                p.set_setting(skey, True)
+        self.handler.postDelayed(self.Run(go), 1800)
+
     def _mini_gesture(self):
-        st = {"x": 0.0, "y": 0.0, "moved": False, "done": False}
+        st = {"x": 0.0, "y": 0.0, "moved": False, "done": False, "drag": 0, "gap": 0.0, "pts": []}
         slop = float(int(jclass("android.view.ViewConfiguration").get(self.act).getScaledTouchSlop()))
         def on_touch(v, e):
             a = int(e.getActionMasked())
             if a == 0:
                 st["x"], st["y"] = float(e.getRawX()), float(e.getRawY())
                 st["moved"] = st["done"] = False
+                st["drag"], st["pts"] = 0, []
                 with tolerated():
                     v.getParent().requestDisallowInterceptTouchEvent(True)
                 return True
             if a == 2:
                 dx = float(e.getRawX()) - st["x"]
                 dy = float(e.getRawY()) - st["y"]
+                if st["drag"]:  # the fullscreen page follows the finger
+                    st["pts"] = (st["pts"] + [(float(e.getEventTime()), float(e.getRawX()), float(e.getRawY()))])[-6:]
+                    self._lyr_full_open_drag(st["drag"], st["drag"] * dy - st["gap"])
+                    return True
                 if abs(dx) > slop or abs(dy) > slop:
                     st["moved"] = True
                 if not st["done"] and abs(dx) > slop * 4 and abs(dx) > abs(dy) * 1.5:
@@ -1027,13 +1153,21 @@ class _QueueEditorHeaderSelect:
                     else:
                         self._mini_prev()
                     return True
-                if not st["done"] and abs(dy) > slop * 2 and abs(dy) > abs(dx):
+                if not st["done"] and abs(dy) > slop and abs(dy) > abs(dx):
                     st["done"] = True
-                    compact = bool(getattr(self, "_mini_hid", False))
-                    if dy < 0 and compact:
-                        self._mini_apply(False)
-                    elif dy > 0 and not compact:
-                        self._mini_apply(True)
+                    sgn = 1 if dy > 0 else -1  # pulled down: the page comes from the top; up: from the bottom
+                    self._lyr_full_open("player", drag=sgn)
+                    if self._lyr_full:
+                        st["drag"], st["gap"] = sgn, slop
+                        st["pts"] = [(float(e.getEventTime()), float(e.getRawX()), float(e.getRawY()))]
+                        self._lyr_full_open_drag(sgn, sgn * dy - st["gap"])
+                return True
+            if a in (1, 3) and st["drag"]:
+                sgn, dist = st["drag"], 0.0
+                dist = sgn * (float(e.getRawY()) - st["y"]) - st["gap"]
+                vy = self._lyr_full_velocity(st["pts"])[1]
+                st["drag"] = 0
+                self._lyr_full_open_end(sgn, dist, sgn * vy)
                 return True
             if a == 1:
                 if not st["moved"] and not st["done"]:

@@ -69,6 +69,12 @@ class _Paints:
         self.line.setColor(jint(int(c)))
 
 
+def _set_card_bridge_enabled(enabled):
+    with tolerated():
+        if jclass is not None:
+            jclass("org.toolgram.musicplus.PyHookBridge").setChatCardEnabled(bool(enabled))
+
+
 class _Card:
     def __init__(self, plugin):
         self.p = plugin
@@ -90,6 +96,7 @@ class _Card:
             return False
         self.legacy = audio is None
         me = self
+        _set_card_bridge_enabled(bool(self.p.get_setting("chat_music_card", True)))
 
         class After(MethodHook):
             def after_hooked_method(self, param):
@@ -133,9 +140,19 @@ class _Card:
             plan = ((audio, "drawMusic", After), (cell, "createDocumentLayout", Layouts),
                     (audio, "setMusicContent", Content), (cell, "onTouchEvent", Touch))
         ok = False
+        bridge = jclass("org.toolgram.musicplus.PyHookBridge") if jclass is not None else None
         for cls, name, h in plan:
             with tolerated():
-                u = self.p.hook_all_methods(cls, name, h())
+                u = None
+                if bridge is not None:
+                    if name == "onTouchEvent":
+                        u = list(bridge.hookChatCardTouch(cls, h()) or [])
+                    elif name == "createDocumentLayout":
+                        u = list(bridge.hookChatCardDocLayout(cls, h()) or [])
+                    elif name in ("drawMusic", "drawContent"):
+                        u = list(bridge.hookChatCardDraw(cls, name, h()) or [])
+                if not u:
+                    u = self.p.hook_all_methods(cls, name, h())
                 if u:
                     self.p._hooks.extend(u if isinstance(u, list) else [u])
                     ok = True
@@ -164,6 +181,7 @@ class _Card:
             crashlog.crumb(f"music card {where}: {type(e).__name__}: {str(e)[:80]}")
 
     def stop(self):
+        _set_card_bridge_enabled(False)
         self.hits.clear()
         self.down.clear()
         self.pics.clear()
@@ -186,7 +204,9 @@ class _Card:
         c = self._cfg_c
         if c is None or now - c[0] > 1.0:
             gs = self.p.get_setting
-            c = self._cfg_c = (now, bool(gs("chat_music_card", True)), True)
+            enabled = bool(gs("chat_music_card", True))
+            _set_card_bridge_enabled(enabled)
+            c = self._cfg_c = (now, enabled, True)
         return c
 
     def _on(self):
@@ -249,7 +269,7 @@ class _Card:
         out = bool(m.isOutOwner())
         mid, did = int(m.getId()), int(m.getDialogId())
         _, bubble, acc, sub = self._pal(cell, out)
-        liked = (mid, did) in self.p._liked_keys()
+        liked = self.p._is_track_liked(m)
         pressed = self.down.get(key)
         s, gap = g.dp(_BTN), g.dp(_GAP)
         px = r - g.dp(8) - s
@@ -467,4 +487,4 @@ class _Card:
                 cell.performHapticFeedback(1)
             cell.invalidate()
         else:
-            self.p._safe_message_actions({"message": m})
+            self.p._safe_message_actions({"message": m, "single": True})

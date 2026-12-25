@@ -229,20 +229,113 @@ def _lyr_from_lrclib(title, artist, album, dur):
         item = _lyr_http_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(q))
     except Exception:
         item = None
-    if not item:
+    res = _lyr_lrclib_result(item) if item else None
+    if res and res["kind"] == "word":
+        return res
+    # the exact record is often line-synced while another upload of the song has word timings
+    try:
         hits = _lyr_http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(
        {"track_name": title, "artist_name": artist})) or []
-        hits = [h for h in hits if h.get("syncedLyrics") or h.get("plainLyrics")]
-        hits.sort(key=lambda h: (not h.get("syncedLyrics"), abs((h.get("duration") or 0) - dur)))
-        item = hits[0] if hits and abs((hits[0].get("duration") or 0) - dur) <= 8 else None
-    if not item:
-        return None
-    return _lyr_lrclib_result(item)
+    except Exception:
+        hits = []
+    off = lambda h: abs((h.get("duration") or 0) - dur)
+    for h in sorted((h for h in hits if _lyr_has_words(h) and (not dur or off(h) <= 3)), key=off)[:3]:
+        word = _lyr_lrclib_result(h)
+        if word and word["kind"] == "word":
+            return word
+    if res:
+        return res
+    hits = [h for h in hits if h.get("syncedLyrics") or h.get("plainLyrics")]
+    hits.sort(key=lambda h: (not h.get("syncedLyrics"), off(h)))
+    if hits and off(hits[0]) <= 8:
+        return _lyr_lrclib_result(hits[0])
+    return None
+
+
+def _lyr_has_words(item):
+    return bool(item.get("hasWordSync")) or "words:" in str(item.get("lyricsfile") or "")
+
+
+def _lyr_yaml_scalar(v):
+    v = v.strip()
+    if len(v) > 1 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    if len(v) > 1 and v[0] == v[-1] == '"':
+        try:
+            return json.loads(v)
+        except Exception:
+            return v[1:-1]
+    return v
+
+
+def _lyr_lyricsfile_lines(doc):
+    """The `lines` list of a Lyricsfile (YAML), without depending on a YAML library."""
+    try:
+        import yaml
+        return (yaml.safe_load(doc) or {}).get("lines") or []
+    except Exception:
+        pass
+    lines, line, cur, words_at, inside = [], None, None, None, False
+    for raw in str(doc).splitlines():
+        body = raw.lstrip(" ")
+        ind = len(raw) - len(body)
+        if not body:
+            continue
+        if ind == 0 and not body.startswith("-"):
+            inside = body.startswith("lines:")
+            continue
+        if not inside:
+            continue
+        if body.startswith("- "):
+            if words_at is not None and ind >= words_at and line is not None:
+                cur = {}
+                line.setdefault("words", []).append(cur)
+            else:
+                line = cur = {}
+                words_at = None
+                lines.append(line)
+            body = body[2:]
+        elif words_at is not None and ind <= words_at:  # back to the line's own keys
+            cur, words_at = line, None
+        key, sep, val = body.partition(":")
+        if not sep or cur is None:
+            continue
+        if key == "words":
+            words_at = ind
+        elif key in ("text", "start_ms", "end_ms"):
+            cur[key] = _lyr_yaml_scalar(val)
+    return lines
+
+
+def _lyr_parse_lyricsfile(doc):
+    num = lambda v: int(float(v)) if v not in (None, "") else None
+    out = []
+    for l in _lyr_lyricsfile_lines(doc):
+        words = [[num(w.get("start_ms")), num(w.get("end_ms")), str(w.get("text") or "")]
+                 for w in (l.get("words") or ()) if w.get("start_ms") not in (None, "")]
+        text = re.sub(r"\s+", " ", str(l.get("text") or "".join(w[2] for w in words))).strip()
+        start = num(l.get("start_ms"))
+        if start is None or not text:
+            continue
+        end = num(l.get("end_ms"))
+        for i, w in enumerate(words):
+            if w[1] is None:
+                w[1] = words[i + 1][0] if i + 1 < len(words) else (end or w[0] + 500)
+        out.append({"t": start, "e": end, "text": text, "w": [tuple(w) for w in words] if len(words) >= 2 else None})
+    out = _lyr_finish(out)
+    return ("word" if any(l["w"] for l in out) else "line", out) if out else (None, [])
 
 
 def _lyr_lrclib_result(item):
     rid = item.get("id")
     tag = ("lrclib:%s" % rid) if rid is not None else "lrclib"
+    if _lyr_has_words(item) and item.get("lyricsfile"):
+        try:
+            kind, lines = _lyr_parse_lyricsfile(item["lyricsfile"])
+        except Exception:
+            kind, lines = None, []
+        if kind == "word":
+            return {"kind": kind, "lines": lines, "src": "LRCLIB", "id": tag}
     if item.get("syncedLyrics"):
         kind, lines = _lyr_parse_lrc(item["syncedLyrics"])
         if kind:
@@ -254,17 +347,173 @@ def _lyr_lrclib_result(item):
     return None
 
 
+def _lyr_http_post_json(url, form, headers=None):
+    import urllib.parse
+    body = jclass("java.lang.String")(urllib.parse.urlencode(form)).getBytes("UTF-8")
+    conn = jclass("java.net.URL")(url).openConnection()
+    conn.setRequestMethod("POST")
+    conn.setDoOutput(True)
+    conn.setConnectTimeout(8000)
+    conn.setReadTimeout(10000)
+    conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+    conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+    for k, v in (headers or {}).items():
+        conn.setRequestProperty(k, v)
+    out = conn.getOutputStream()
+    try:
+        out.write(body)
+    finally:
+        out.close()
+    code = int(conn.getResponseCode())
+    if code != 200:
+        return None
+    stream = conn.getInputStream()
+    try:
+        sc = jclass("java.util.Scanner")(stream, "UTF-8").useDelimiter("\\A")
+        return json.loads(str(sc.next())) if sc.hasNext() else None
+    finally:
+        stream.close()
+
+
+_NE_HEADERS = {"Referer": "https://music.163.com/", "Cookie": "appver=2.0.2; os=pc"}
+_NE_YRC_LINE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_NE_YRC_WORD = re.compile(r"\((\d+),(\d+),-?\d+\)(.*?)(?=\(\d+,\d+,-?\d+\)|$)", re.S)
+
+
+def _lyr_parse_yrc(text):
+    lines = []
+    for raw in str(text).splitlines():
+        m = _NE_YRC_LINE.match(raw.strip())
+        if not m:
+            continue
+        t, d, body = int(m.group(1)), int(m.group(2)), m.group(3)
+        words = [[int(a), int(a) + int(b), c] for a, b, c in _NE_YRC_WORD.findall(body)]
+        words = [w for w in words if w[2] != ""]
+        line_text = re.sub(r"\s+", " ", "".join(w[2] for w in words)).strip()
+        if not line_text:
+            continue
+        line = {"t": t, "e": t + d, "text": line_text, "w": None}
+        if len(words) >= 2:
+            line["w"] = [tuple(w) for w in words]
+        lines.append(line)
+    lines = _lyr_finish(lines)
+    return ("word" if any(l["w"] for l in lines) else "line", lines) if lines else (None, [])
+
+
+def _lyr_ne_search(title, artist, dur):
+    import urllib.parse
+    out, seen = [], set()
+    tc, ac = _lyr_compact(title), _lyr_compact(artist)
+    for q in dict.fromkeys([(title + " " + artist).strip(), title]):
+        if not q:
+            continue
+        data = None
+        attempts = (
+            lambda: _lyr_http_post_json("https://music.163.com/api/search/get",
+                                        {"s": q, "type": 1, "offset": 0, "limit": 10, "total": "true"}, _NE_HEADERS),
+            lambda: _lyr_http_post_json("https://music.163.com/api/cloudsearch/pc",
+                                        {"s": q, "type": 1, "offset": 0, "limit": 10, "total": "true"}, _NE_HEADERS),
+        )
+        for attempt in attempts:
+            try:
+                data = attempt()
+            except Exception:
+                data = None
+            res_d = data.get("result") if isinstance(data, dict) else None
+            if isinstance(res_d, dict) and res_d.get("songs"):
+                break
+        res_d = data.get("result") if isinstance(data, dict) else None
+        for it in (res_d.get("songs") if isinstance(res_d, dict) else None) or []:
+            sid = it.get("id")
+            if sid is None or sid in seen:
+                continue
+            seen.add(sid)
+            nm = _lyr_compact(it.get("name") or "")
+            if not nm or not (nm == tc or (len(tc) >= 3 and (tc in nm or nm in tc))):
+                continue
+            arts = [_lyr_compact(a.get("name") or "") for a in (it.get("artists") or it.get("ar") or [])]
+            a_ok = (not ac) or any(a and (a in ac or ac in a) for a in arts)
+            d = int(it.get("duration") or it.get("dt") or 0) / 1000.0
+            d = d if d else int(it.get("dt") or 0) / 1000.0
+            if dur and d and abs(d - dur) > 4:
+                continue
+            score = (0 if a_ok else 1, abs(d - dur) if dur and d else 99, 0 if nm == tc else 1)
+            out.append((score, int(sid), d))
+        if out:
+            break
+    out.sort()
+    return out
+
+
+def _lyr_ne_eapi(path, payload):
+    """Netease's eapi endpoints return the word-level (yrc) lyric that the plain api leaves out."""
+    import hashlib
+    text = json.dumps(dict(payload, e_r=False), separators=(",", ":"))
+    digest = hashlib.md5(("nobody%suse%smd5forencrypt" % (path, text)).encode("utf-8")).hexdigest()
+    msg = "%s-36cd479b6b5-%s-36cd479b6b5-%s" % (path, text, digest)
+    SKS = jclass("javax.crypto.spec.SecretKeySpec")
+    cipher = jclass("javax.crypto.Cipher").getInstance("AES/ECB/PKCS5Padding")
+    cipher.init(1, SKS(jclass("java.lang.String")("e82ckenh8dichen8").getBytes("UTF-8"), "AES"))
+    enc = cipher.doFinal(jclass("java.lang.String")(msg).getBytes("UTF-8"))
+    hexed = "".join("%02X" % (int(b) & 0xFF) for b in enc)
+    return _lyr_http_post_json("https://interface3.music.163.com/eapi" + path.replace("/api", "", 1),
+                               {"params": hexed}, {"Cookie": "os=pc; appver=8.10.35", "Referer": "https://music.163.com/"})
+
+
+def _lyr_ne_result(sid):
+    data = {}
+    try:
+        data = _lyr_ne_eapi("/api/song/lyric/v1", {"id": int(sid), "cp": False, "tv": 0, "lv": 0, "rv": 0,
+                                                    "kv": 0, "yv": 0, "ytv": 0, "yrv": 0}) or {}
+    except Exception:
+        data = {}
+    if not (data.get("yrc") or {}).get("lyric"):
+        data = {}
+    for url in () if data else ("https://music.163.com/api/song/lyric/v1?id=%d&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1" % int(sid),
+                "https://music.163.com/api/song/lyric?id=%d&lv=1&kv=1&tv=-1&yv=1" % int(sid)):
+        try:
+            data = _lyr_http_json(url, _NE_HEADERS) or {}
+        except Exception:
+            data = {}
+        if (data.get("yrc") or {}).get("lyric") or (data.get("lrc") or {}).get("lyric"):
+            break
+    kind, lines = None, []
+    yrc = ((data.get("yrc") or {}).get("lyric") or "").strip()
+    if yrc:
+        kind, lines = _lyr_parse_yrc(yrc)
+    lrc = ((data.get("lrc") or {}).get("lyric") or "").strip()
+    if (kind is None or kind != "word") and lrc:
+        k2, l2 = _lyr_parse_lrc(lrc)
+        if k2 and (kind is None or _LYR_RANK[k2] > _LYR_RANK[kind]):
+            kind, lines = k2, l2
+    return {"kind": kind, "lines": lines, "src": "Netease", "id": "netease:%d" % int(sid)} if kind else None
+
+
+def _lyr_from_netease(title, artist, album, dur):
+    for _score, sid, _d in _lyr_ne_search(title, artist, dur)[:3]:
+        try:
+            res = _lyr_ne_result(sid)
+        except Exception:
+            res = None
+        if res:
+            return res
+    return None
+
+
 def _lyr_online(title, artist, album, dur):
     variants = _lyr_variants(title, artist)
     best = None
-    for provider in (_lyr_from_unison, _lyr_from_lrclib):
+    # LRCLIB is asked before NetEase, so its word timings win; on line / plain ties NetEase still does
+    for provider in (_lyr_from_unison, _lyr_from_lrclib, _lyr_from_netease):
         for t, a in variants:
             try:
                 res = provider(t, a, album, dur)
             except Exception:
                 res = None
             if res:
-                if best is None or _LYR_RANK[res["kind"]] > _LYR_RANK[best["kind"]]:
+                tie = (provider is _lyr_from_netease and best is not None and res["kind"] == best["kind"]
+                       and str(best.get("id", "")).startswith("lrclib"))
+                if best is None or tie or _LYR_RANK[res["kind"]] > _LYR_RANK[best["kind"]]:
                     best = res
                 break
         if best and best["kind"] == "word":
@@ -280,7 +529,7 @@ def _lyr_online(title, artist, album, dur):
     return best
 
 
-def _lyr_fetch(title, artist, album, dur, embedded=None, online=True, early=None, prefer=None):
+def _lyr_fetch_net(title, artist, album, dur, embedded=None, online=True, early=None, prefer=None):
     if prefer and (online or prefer == "local"):
         res = _lyr_by_id(prefer, title, artist, album, dur, embedded)
         if res:
@@ -300,6 +549,82 @@ def _lyr_fetch(title, artist, album, dur, embedded=None, online=True, early=None
     return res
 
 
+_LYR_DISK_MAX = 400
+
+
+def _lyr_disk_dir():
+    try:
+        ctx = find_class("org.telegram.messenger.ApplicationLoader").applicationContext
+        d = jclass("java.io.File")(ctx.getFilesDir(), "musicplus_lyrics")
+        d.mkdirs()
+        return str(d.getAbsolutePath())
+    except Exception:
+        return None
+
+
+def _lyr_disk_path(title, artist, prefer):
+    import hashlib, os
+    d = _lyr_disk_dir()
+    if not d:
+        return None
+    raw = "%s|%s|%s" % (_lyr_compact(title), _lyr_compact(artist), prefer or "auto")
+    return os.path.join(d, hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20] + ".json")
+
+
+def _lyr_disk_get(title, artist, prefer):
+    from . import fsio
+    p = _lyr_disk_path(title, artist, prefer)
+    d = fsio.read_json(p) if p else None
+    if isinstance(d, dict) and d.get("lines") and d.get("kind") in _LYR_RANK:
+        return d
+    return None
+
+
+def _lyr_disk_put(title, artist, prefer, res):
+    import os
+    from . import fsio
+    try:
+        if not res or not res.get("lines") or res.get("id") == "local":
+            return
+        p = _lyr_disk_path(title, artist, prefer)
+        if not p:
+            return
+        slim = {"v": 2, "kind": res["kind"], "src": res.get("src", ""), "id": res.get("id", ""),
+                "lines": [{k: v for k, v in l.items() if k != "_ends"} for l in res["lines"]]}
+        fsio.write_json(p, slim)
+        d = os.path.dirname(p)
+        names = [os.path.join(d, n) for n in os.listdir(d) if n.endswith(".json")]
+        if len(names) > _LYR_DISK_MAX:
+            names.sort(key=os.path.getmtime)
+            for old in names[:len(names) - _LYR_DISK_MAX]:
+                fsio.remove(old)
+    except Exception:
+        pass
+
+
+def _lyr_fetch(title, artist, album, dur, embedded=None, online=True, early=None, prefer=None):
+    """Network fetch with an on-device copy, so the selected lyrics keep working offline."""
+    old = None  # a NetEase copy saved before LRCLIB took priority: look once more
+    if prefer and prefer != "local":
+        hit = _lyr_disk_get(title, artist, prefer)
+        if hit:
+            return hit
+    elif not prefer and not (embedded and embedded.get("kind") == "word"):
+        hit = _lyr_disk_get(title, artist, None)
+        if hit and hit["kind"] == "word":
+            if not online or hit.get("v") == 2 or not str(hit.get("id", "")).startswith("netease"):
+                return hit  # already the best quality: keep it, don't search again
+            old = hit
+    res = _lyr_fetch_net(title, artist, album, dur, embedded, online, early, prefer)
+    if old is not None and (res is None or res["kind"] != "word"):
+        return old
+    if res is not None and res is not embedded:
+        _lyr_disk_put(title, artist, prefer, res)
+    if res is None:
+        res = _lyr_disk_get(title, artist, None)
+    return res
+
+
 _BRACKETS = r"\s*[\(\[\{\u00ab\uff08][^\)\]\}\u00bb\uff09]*[\)\]\}\u00bb\uff09]"
 _ARTIST_SPLIT = r"\s*(?:,|&|/|;|\u060c|\u061b|\bfeat\.?|\bft\.?|\bwith\b|\s\u0648\s)\s*"
 
@@ -312,55 +637,99 @@ def _lyr_variants(title, artist):
     return list(dict.fromkeys([(title, artist), (clean_t, first_a)]))
 
 
-def _lyr_candidates(title, artist, album, dur, embedded=None, online=True):
+def _lyr_candidates(title, artist, album, dur, embedded=None, online=True, progress=None):
+    """Every source at once. progress(results_so_far, names_still_loading) is called as each one answers."""
     import urllib.parse
-    out, seen = [], set()
-    def add(res, note=""):
-        if res and res.get("id") not in seen:
-            seen.add(res.get("id"))
-            res = dict(res)
-            res["note"] = note
-            out.append(res)
-    if embedded:
-        e = dict(embedded)
-        e["id"] = "local"
-        add(e)
-    if not online:
+    fmt = lambda d: ("%d:%02d" % (int(d) // 60, int(d) % 60)) if d else ""
+
+    def note(res, text="", d=0):
+        return dict(res, note=text, _d=d) if res else None
+
+    def unison():
+        for t, a in _lyr_variants(title, artist):
+            try:
+                res = _lyr_from_unison(t, a, album, dur)
+            except Exception:
+                res = None
+            if res:
+                return [note(res)]
+        return []
+
+    def netease():
+        for t, a in _lyr_variants(title, artist):
+            got = []
+            try:
+                for _score, sid, d in _lyr_ne_search(t, a, dur)[:2]:
+                    got.append(note(_lyr_ne_result(sid), fmt(d), d))
+            except Exception:
+                pass
+            if any(got):
+                return got
+        return []
+
+    def lrclib():
+        hits = []
+        for t, a in _lyr_variants(title, artist):
+            try:
+                got = _lyr_http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(
+               {"track_name": t, "artist_name": a})) or []
+            except Exception:
+                got = []
+            hits = [h for h in got if h.get("syncedLyrics") or h.get("plainLyrics") or h.get("lyricsfile")]
+            if hits:
+                break
+        off = lambda h: abs((h.get("duration") or 0) - dur)
+        near = [h for h in hits if off(h) <= 5] or hits
+        near.sort(key=lambda h: (not _lyr_has_words(h), not h.get("syncedLyrics"), off(h)))
+        return [note(_lyr_lrclib_result(h), fmt(int(h.get("duration") or 0)), int(h.get("duration") or 0))
+                for h in near[:2]]
+
+    jobs = []
+    if online:
+        jobs = [("Unison", unison), ("LRCLIB", lrclib), ("NetEase", netease),
+                ("Lyrics.ovh", lambda: [note(_lyr_ovh_any(title, artist, album, dur))]),
+                ("Genius", lambda: [note(g, g.get("note", "")) for g in _lyr_genius_all(title, artist, 1)])]
+    slots = [None] * len(jobs)  # fixed order, so rows don't jump around while loading
+
+    def collect():
+        found = [note(dict(embedded, id="local"))] if embedded else []
+        found += [c for slot in slots for c in (slot or ()) if c]
+        out, seen, sigs = [], set(), set()
+        for c in found:
+            sig = (c.get("kind"), len(c.get("lines") or ()), str((c.get("lines") or [""])[:2]))
+            if c.get("id") not in seen and sig not in sigs:
+                seen.add(c.get("id"))
+                sigs.add(sig)
+                out.append(c)
+        # drop wrong-length versions when at least one right-length one exists
+        if dur and any(c.get("_d") and abs(c["_d"] - dur) <= 5 for c in out):
+            out = [c for c in out if not c.get("_d") or abs(c["_d"] - dur) <= 5 or c.get("id") == "local"]
         return out
-    for t, a in _lyr_variants(title, artist):
+
+    def report():
+        if progress is not None:
+            progress(collect(), [name for (name, _), slot in zip(jobs, slots) if slot is None])
+
+    lock = threading.Lock()
+
+    def run(i, fn):
         try:
-            add(_lyr_from_unison(t, a, album, dur))
-        except Exception:
-            pass
-        if "unison" in seen:
-            break
-    hits = []
-    for t, a in _lyr_variants(title, artist):
-        try:
-            got = _lyr_http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(
-           {"track_name": t, "artist_name": a})) or []
+            got = fn()
         except Exception:
             got = []
-        hits = [h for h in got if h.get("syncedLyrics") or h.get("plainLyrics")]
-        if hits:
-            break
-    hits.sort(key=lambda h: (not h.get("syncedLyrics"), abs((h.get("duration") or 0) - dur)))
-    for h in hits[:6]:
-        d = int(h.get("duration") or 0)
-        note = ("%d:%02d" % (d // 60, d % 60)) if d else ""
-        add(_lyr_lrclib_result(h), note)
-    with_ovh = None
-    try:
-        with_ovh = _lyr_ovh_any(title, artist, album, dur)
-    except Exception:
-        pass
-    add(with_ovh)
-    try:
-        for g in _lyr_genius_all(title, artist, 2):
-            add(g, g.get("note", ""))
-    except Exception:
-        pass
-    return out
+        with lock:
+            slots[i] = got
+            report()
+
+    report()
+    threads = [threading.Thread(target=run, args=(i, fn), daemon=True) for i, (_, fn) in enumerate(jobs)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    out = collect()
+    out.sort(key=lambda c: (c.get("id") != "local", -_LYR_RANK.get(c.get("kind"), 0)))
+    return out[:6]
 
 
 def _lyr_by_id(pid, title, artist, album, dur, embedded=None):
@@ -375,6 +744,21 @@ def _lyr_by_id(pid, title, artist, album, dur, embedded=None):
             if res:
                 return res
         return None
+    if pid == "netease":
+        for t, a in _lyr_variants(title, artist):
+            try:
+                res = _lyr_from_netease(t, a, album, dur)
+            except Exception:
+                res = None
+            if res:
+                return res
+        return None
+    if pid and pid.startswith("netease:"):
+        sid = pid.split(":", 1)[1]
+        try:
+            return _lyr_ne_result(int(sid)) if sid.isdigit() else None
+        except Exception:
+            return None
     if pid == "ovh":
         return _lyr_ovh_any(title, artist, album, dur)
     if pid == "genius" or (pid and pid.startswith("genius:")):

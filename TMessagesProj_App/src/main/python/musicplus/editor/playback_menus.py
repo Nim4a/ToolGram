@@ -163,6 +163,8 @@ class _QueueEditorPlaybackMenus:
         self.p._view_artist_in_library(artist, message)
 
     def _on_seek(self, kind, val):
+        if kind == "start":
+            self._glide_stop("_glide_mini")
         bar = self.mini_bar
         cur = self.mini_cur
         if kind == "start":
@@ -179,6 +181,28 @@ class _QueueEditorPlaybackMenus:
                 with tolerated():
                     mc.seekToProgress(pm, jfloat(frac) if jfloat else frac)
 
+    def _ensure_queue(self, m):
+
+
+        with tolerated():
+            mc = self.p._get_mc()
+            pl = self.p._get_playlist(mc) if mc is not None else None
+            items = [x for x in self.items if x is not None]
+            if pl is None or len(items) < 2 or int(pl.size()) >= len(items):
+                return
+            stored = items if self.reversed else items[::-1]
+            from ..compat import get_private_field
+            pmap = get_private_field(mc, "playlistMap")
+            pl.clear()
+            if pmap is not None:
+                pmap.clear()
+            for x in stored:
+                pl.add(x)
+                self.p._map_put(mc, x)
+            idx = self.p._index_of(pl, int(m.getId()), int(m.getDialogId()))
+            self.p._set_int_field(mc, "currentPlaylistNum", max(0, idx))
+            self.p._finish_bulk_edit(mc, pl)
+
     def _mini_toggle(self):
         mc, pm = self._mini_playing()
         if mc is None:
@@ -188,6 +212,7 @@ class _QueueEditorPlaybackMenus:
                 if getattr(self.p, "_closed", None) is not None and self.p._rs_reopen_closed(play=True, done=self._reload):
                     pass
                 elif self.items:
+                    self._ensure_queue(self.items[0])
                     mc.playMessage(self.items[0])
                 elif self.p._resume_available():
                     self.p._resume_restore(play=True, done=self._reload)
@@ -210,7 +235,7 @@ class _QueueEditorPlaybackMenus:
         for v in views:
             with tolerated():
                 v.setEnabled(not empty)
-                v.setImageAlpha(110 if empty else 255)
+                v.setImageAlpha(255)
         with tolerated():
             self.mini_bar.setEnabled(not empty)
 
@@ -220,6 +245,9 @@ class _QueueEditorPlaybackMenus:
             if self._mini_playing()[1] is None:
                 return
             self.p._get_mc().playNextMessage()
+        with tolerated():
+            self._mini_update()
+            self._nudge_update()
 
     def _mini_prev(self):
         self._swap_dir = -1
@@ -227,6 +255,9 @@ class _QueueEditorPlaybackMenus:
             if self._mini_playing()[1] is None:
                 return
             self.p._get_mc().playPreviousMessage()
+        with tolerated():
+            self._mini_update()
+            self._nudge_update()
 
     def _update_mini_like(self, msg):
         liked = bool(msg is not None and self.p._is_track_liked(msg))
@@ -320,25 +351,67 @@ class _QueueEditorPlaybackMenus:
             items.append(("i", ("msg_stories_timer",)))
         elif st["sleep"]:
             items.append(("t", st["sleep"]))
-        if st["speed"] != 1.0 or st["pitch"]:
-            bits = []
-            if st["speed"] != 1.0:
-                bits.append(f"{st['speed']:g}×")
-            if st["pitch"]:
-                bits.append(f"{st['pitch']:+d}")
-            items.append(("t", " ".join(bits)))
+        if st["speed"] != 1.0:
+            items.append(("t", f"{st['speed']:g}×"))
         if st["rep"] or st["shuf"] or st["rev"]:
             items.append(("lo", (st["rep"], st["shuf"], st["rev"])))
         if st["eq"]:
-            items.append(("i", ("msg_download_settings", "msg_equalizer", "equalizer", "msg_filter", "msg_customize")))
+            items.append(("i", ("mp_eq_bars",)))
         if st["xf"]:
             items.append(("i", ("msg_blur_linear",)))
         if st["off"]:
             items.append(("i", ("menu_download_off_24", "msg_download")))
-        if len(items) > 3:
-            n = len(items) - 2
-            items = items[:2] + [("t", f"+{n}")]
         return items
+
+    def _pill_width(self, items, tint=0):
+        """Rendered width (px) of the pill for these items."""
+        pad = 2 * self.dp(11)
+        parts = []
+        paint = None
+        with tolerated():
+            paint = self._text("", 12, tint, bold=True).getPaint()
+        for kind, val in items:
+            if kind == "t":
+                w = int(paint.measureText(str(val))) + 1 if paint is not None else self.dp(7 * len(str(val)))
+                parts.append(w)
+            elif kind == "i":
+                parts.append(self.dp(18))
+            else:  # two icons are drawn as one combined 22dp icon
+                parts.append(self.dp(22) if len(self._loop_order_res(*val)) >= 2 else self.dp(18))
+        return pad + sum(parts) + self.dp(5) * max(0, len(parts) - 1)
+
+    def _pill_fit(self, st, avail):
+        """Items that fit in `avail` px: everything that fits, the rest folded into a "+n" chip, and only a bare
+        settings icon when even that is too wide (small screens)."""
+        items = self._pill_items(st)
+        if avail <= 0 or self._pill_width(items) <= avail:
+            return items
+        for k in range(len(items) - 1, 0, -1):
+            cand = items[:k] + [("t", "+%d" % (len(items) - k))]
+            if self._pill_width(cand) <= avail:
+                return cand
+        cand = [("t", "+%d" % len(items))]
+        if self._pill_width(cand) <= avail:
+            return cand
+        return [("i", self._TUNE_ICONS)]
+
+    def _pill_refit(self, *a):
+        with tolerated():
+            av = self._pill_avail() // max(1, self.dp(2))
+            if av != self.__dict__.get("_pill_av"):
+                self._pill_av = av
+                self.handler.post(self.Run(self._pill_update))
+
+    def _pill_avail(self):
+        """Free width (px) between the left edge of the control row and the previous-track button."""
+        try:
+            w, mw = int(self.mini_ctl.getWidth()), int(self.mini_mid.getWidth())
+            if w <= 0 or mw <= 0:
+                return self.dp(38)  # not measured yet: stay small, the layout listener re-fits
+            # previous / play / next are centred; the pill starts after its 10dp margin, keep 4dp clear
+            return max(self.dp(24), (w - mw) // 2 - self.dp(14))
+        except Exception:
+            return self.dp(38)
 
     def _loop_order_res(self, rep, shuf, rev):
         loop = "one" if rep == 2 else "all" if rep == 1 else None
@@ -355,12 +428,36 @@ class _QueueEditorPlaybackMenus:
             out.append(int(self._res("player_new_order", "player_reverse") if rev else self._res("player_new_shuffle", "player_shuffle", "msg_shuffle") or 0))
         return [r for r in out if r]
 
+    def _loop_icon_view(self, res, tint, size):
+        """One icon view for a repeat / order combination: a single icon, or two overlapped into one."""
+        iv = _cls("android.widget.ImageView")(self.act)
+        if len(res) >= 2:
+            try:
+                D = _cls("android.graphics.drawable.Drawable")
+                ds = []
+                for r in res[:2]:
+                    d = self.act.getDrawable(int(r)).mutate()
+                    d.setTint(int(tint))
+                    ds.append(d)
+                ld = _cls("android.graphics.drawable.LayerDrawable")(jarray(D)(ds))
+                off = int(size * 0.34)
+                ld.setLayerInset(0, 0, 0, off, off)
+                ld.setLayerInset(1, off, off, 0, 0)
+                iv.setImageDrawable(ld)
+                return iv
+            except Exception:
+                pass
+        iv.setImageResource(int(res[0]))
+        iv.setColorFilter(int(tint))
+        return iv
+
     def _pill_update(self):
         pill = getattr(self, "mini_pill", None)
         if pill is None:
             return
         st = self._pb_state()
-        key = tuple(sorted(st.items()))
+        avail = self._pill_avail()
+        key = tuple(sorted(st.items())) + (avail // max(1, self.dp(2)),)
         if getattr(self, "_rep_state", None) == key:
             return
         self._rep_state = key
@@ -389,19 +486,29 @@ class _QueueEditorPlaybackMenus:
             if pill.getChildCount():
                 lp.setMargins(self.dp(5), 0, 0, 0)
             pill.addView(tv, lp)
+        snug = max(0, (avail - self.dp(18)) // 2)  # side padding that still fits one icon
         if idle:
-            pill.setPadding(self.dp(10), 0, self.dp(10), 0)
+            pill.setPadding(min(self.dp(10), snug), 0, min(self.dp(10), snug), 0)
             add_icon(int(self._res(*self._TUNE_ICONS)))
             return
-        pill.setPadding(self.dp(11), 0, self.dp(11), 0)
-        for kind, val in self._pill_items(st):
+        fit = self._pill_fit(st, avail)
+        side = self.dp(11) if self._pill_width(fit) <= avail else min(self.dp(11), snug)
+        pill.setPadding(side, 0, side, 0)
+        for kind, val in fit:
             if kind == "t":
                 add_text(val)
             elif kind == "i":
-                add_icon(int(self._res(*val)))
+                add_icon(int(self._res(*(self._TUNE_ICONS if val and val[0] == "mp_eq_bars" else val))))
             else:
-                for r in self._loop_order_res(*val):
-                    add_icon(r)
+                res = self._loop_order_res(*val)
+                if len(res) >= 2:  # repeat + shuffle / reverse: one combined icon
+                    lp = LPl(self.dp(22), self.dp(22))
+                    if pill.getChildCount():
+                        lp.setMargins(self.dp(5), 0, 0, 0)
+                    pill.addView(self._loop_icon_view(res, tint, self.dp(22)), lp)
+                else:
+                    for r in res:
+                        add_icon(r)
 
     def _open_playback_sheet(self):
         from ..sheets import _PlaybackSheet
@@ -420,9 +527,6 @@ class _QueueEditorPlaybackMenus:
         self.p._pb_apply_now(force)
 
     def _pb_reapply(self):
-        p = self.p
-        with tolerated():
-            p._eq_sync()
         with tolerated():
             self._pb_apply(force=False)
 
@@ -438,6 +542,32 @@ class _QueueEditorPlaybackMenus:
             if self.dialog.isShowing():
                 self._mini_update()
 
+    def _glide_stop(self, key):
+        an = self.__dict__.pop(key, None)
+        if an is not None:
+            with tolerated():
+                an.cancel()
+
+    def _glide(self, bar, frac, key):
+        """Let Java move the seek bar between the half-second updates instead of jumping."""
+        self._glide_stop(key)
+        now = int(frac * 1000)
+        bar.setProgress(now)
+        with tolerated():
+            mc, pm = self._mini_playing()
+            if pm is None or bool(mc.isMessagePaused()):
+                return
+            dur = float(pm.getDuration())
+            if dur <= 0:
+                return
+            end = min(1000, now + int(round(700.0 / dur)))
+            if end > now:
+                an = _cls("android.animation.ObjectAnimator").ofInt(bar, "progress", jarray(jint)([now, end]))
+                an.setDuration(700)
+                an.setInterpolator(_cls("android.view.animation.LinearInterpolator")())
+                an.start()
+                self.__dict__[key] = an
+
     def _mini_tick(self):
         alive = False
         with tolerated():
@@ -450,11 +580,12 @@ class _QueueEditorPlaybackMenus:
             go = self._mini_tick_body() is not False
         finally:
             if go:
-                self.handler.postDelayed(self.mini_run, 500)
+                self.handler.removeCallbacks(self.mini_run)
+                self.handler.postDelayed(self.mini_run, self._mini_delay())
 
     def revive_tick(self):
         with tolerated():
-            if not self.dialog.isShowing() or time.monotonic() - getattr(self, "_last_tick", time.monotonic()) < 3.0:
+            if time.monotonic() - getattr(self, "_last_tick", time.monotonic()) < 3.0 or not self.dialog.isShowing():
                 return
             self.handler.removeCallbacks(self.mini_run)
             self.handler.post(self.mini_run)
@@ -465,24 +596,35 @@ class _QueueEditorPlaybackMenus:
         with tolerated():
             current_fragment = get_last_fragment()
             if current_fragment is not None:
-                name = str(current_fragment.getClass().getName()).lower()
-                args = current_fragment.getArguments() if hasattr(current_fragment, "getArguments") else None
-                selecting = False
-                if args is not None:
-                    with tolerated():
-                        selecting = bool(args.getBoolean("onlySelect", False))
-                    with tolerated():
-                        da = jclass("org.telegram.ui.DialogsActivity")
-                        selecting = selecting or int(args.getInt("dialogsType", -1)) == int(da.DIALOGS_TYPE_FORWARD)
-                sharing = "shareactivity" in name or "chooseractivity" in name or "sendtoactivity" in name
-                if ("dialogsactivity" in name and selecting) or sharing:
+                fh = int(current_fragment.hashCode())
+                cached = self.__dict__.get("_frag_dec")
+                if cached is not None and cached[0] == fh:
+                    leave = cached[1]
+                else:
+                    name = str(current_fragment.getClass().getName()).lower()
+                    args = current_fragment.getArguments() if hasattr(current_fragment, "getArguments") else None
+                    selecting = False
+                    if args is not None:
+                        with tolerated():
+                            selecting = bool(args.getBoolean("onlySelect", False))
+                        with tolerated():
+                            da = jclass("org.telegram.ui.DialogsActivity")
+                            selecting = selecting or int(args.getInt("dialogsType", -1)) == int(da.DIALOGS_TYPE_FORWARD)
+                    sharing = "shareactivity" in name or "chooseractivity" in name or "sendtoactivity" in name
+                    leave = ("dialogsactivity" in name and selecting) or sharing
+                    self._frag_dec = (fh, leave)
+                if leave:
                     if not self.tabmode:
                         self.dialog.dismiss()
                         return False
         with tolerated():
             self._mini_update()
         with tolerated():
-            self._refresh_dl()
+            self._xmas_sync()
+        self._dl_n = self.__dict__.get("_dl_n", 0) + 1
+        if self._dl_n % 2 == 0:
+            with tolerated():
+                self._refresh_dl()
         with tolerated():
             if self.tab == "lyrics" and not self._lyr_running:
                 self._lyr_start()
@@ -561,6 +703,8 @@ class _QueueEditorPlaybackMenus:
                 self.cover.setImageBitmap(e)
                 self._bmp_used = (e, self._cover_key)
                 self._cover_src = "bmp"
+                with tolerated():
+                    self._lyr_full_warm(self._cover_key, e, pm)
                 return True
         bmp = None
         with tolerated():
@@ -585,6 +729,8 @@ class _QueueEditorPlaybackMenus:
                         if self._cover_key is not None:
                             self.p._emb_put(self._cover_key, bmp)
                             self._apply_embedded(self._cover_key)
+                    with tolerated():
+                        self._lyr_full_warm(self._cover_key, bmp, pm)
                 return True
         if self.cover_biv:
             with tolerated():
@@ -602,7 +748,7 @@ class _QueueEditorPlaybackMenus:
     def _tint_from_cover(self):
         if not self.tabmode:
             return
-        if not self.p.get_setting("dynamic_tint", True):
+        if not self.p.get_setting("dynamic_tint", False):
             if tint.current() is not None:
                 tint.set_current(None)
             return
@@ -624,9 +770,10 @@ class _QueueEditorPlaybackMenus:
                 bmp = e if (e is not None and e is not False) else None
         c = None
         if bmp is not None:
-            ready, c = tint.get(bmp, self.c_player_bg)
+            bg = tint.ref_bg(self.c_player_bg)
+            ready, c = tint.get(bmp, bg)
             if not ready:
-                tint.request(bmp, self.c_player_bg)
+                tint.request(bmp, bg)
                 w = getattr(self, "_tint_wait", 0)
                 if w < 8:
                     self._tint_wait, self._tint_left = w + 1, left
@@ -638,6 +785,8 @@ class _QueueEditorPlaybackMenus:
                 return
             self._tint_bmp = (bmp, self._cover_key)
             self._tint_left, self._tint_got = 0, True
+            with tolerated():
+                tint.publish(c, self._cover_key)
             if c != tint.current():
                 tint.set_current(c)
 
@@ -647,14 +796,30 @@ class _QueueEditorPlaybackMenus:
             return
         self._pick_key, self._pick_t = k, time.monotonic()
         self._lib_update_playing_icons(k, False)
+        new_track = k != self.__dict__.get("playing_key")
         label = (self._title_of(m), self._author_of(m))
         if label != self._mini_last:
+            first = self._mini_last is None
             self._mini_last = label
-            self.mini_title.setText(label[0])
-            self.mini_sub.setText(label[1])
+            d, self._swap_dir = getattr(self, "_swap_dir", 1), 1
+            sh = self.dp(18)
+            _swap.swap_text(self.mini_title, lambda: self.mini_title.setText(label[0]), sh, d, self.Run, not first)
+            _swap.swap_text(self.mini_sub, lambda: self.mini_sub.setText(label[1]), sh, d, self.Run, not first)
+        if new_track:
+            with tolerated():
+                self._mini_frac = 0.0
+                self._mini_fill_update()
+            with tolerated():
+                if not self.seeking:
+                    self._glide_stop("_glide_mini"); self.mini_bar.setProgress(0)
+                    self.mini_cur.setText(_fmt_time(0))
+                    self.mini_dur.setText(_fmt_time(m.getDuration()))
         if k != self._cover_key:
+            if self._cover_key is not None:
+                with tolerated():
+                    _swap.pop_in(self.cover)
             self._cover_key = k
-            self._tint_left, self._tint_got = 10, False
+            self._tint_left, self._tint_got = 40, False
             self._cover_repeat_tries = 0
             self._cover_ok = self._set_cover(self.p._get_mc(), m)
             self._cover_retry = 40
@@ -746,7 +911,7 @@ class _QueueEditorPlaybackMenus:
             if self._cover_key is not None:
                 _swap.pop_in(self.cover)
             self._cover_key = k
-            self._tint_left, self._tint_got = 10, False
+            self._tint_left, self._tint_got = 40, False
             self._cover_repeat_tries = 0
             self._cover_ok = self._set_cover(mc, pm)
             self._cover_retry = 40
@@ -758,20 +923,34 @@ class _QueueEditorPlaybackMenus:
         with tolerated():
             has = (self.cover.getImageReceiver().getBitmap() is not None) if self.cover_biv \
                 else (self.cover.getDrawable() is not None)
-            self.mini_glyph.setVisibility(4 if (has or self._cover_ok) else 0)
+            self.mini_glyph.setVisibility(4 if (has or (self._cover_ok and self._cover_retry > 34)) else 0)
         paused = bool(mc.isMessagePaused())
         if self._mini_state != ("pl", paused):
             self._mini_state = ("pl", paused)
             self._paused = paused
             self._mini_pause_ui(paused)
             sp = self._styled_playing
+            if sp is None or sp < 0 or sp not in self.row_refs:
+                sp = self._playing_pos()
+                self._styled_playing = sp
             if sp is not None and sp >= 0:
                 self._style_row(sp, sp)
+        with tolerated():
+            # Rows can be built (or rebuilt) after the state last changed; restyle the playing row
+            # whenever its view isn't the one we already styled for this play/pause state.
+            pp = self._playing_pos()
+            R = self.row_refs.get(pp) if pp >= 0 else None
+            sig = (pp, paused, id(R) if R is not None else None)
+            if R is not None and sig != self.__dict__.get("_row_sty_sig"):
+                self._row_sty_sig = sig
+                self._paused = paused
+                self._style_row(pp, pp)
+                self._styled_playing = pp
         with tolerated():
             self._mini_frac = float(pm.audioProgress)
             self._mini_fill_update()
         if not self.seeking:
-            self.mini_bar.setProgress(int(float(pm.audioProgress) * 1000))
+            self._glide(self.mini_bar, float(pm.audioProgress), "_glide_mini")
             self.mini_cur.setText(_fmt_time(pm.audioProgressSec))
             self.mini_dur.setText(_fmt_time(pm.getDuration()))
         self._update_locate_visibility()
@@ -791,8 +970,6 @@ class _QueueEditorPlaybackMenus:
         if self.sel_mode:
             self._set_sel_mode(False)
         self._load()
-        if self.tab != "queue":
-            self._set_tab("queue")
         try:
             self._set_h(self.h_min)
         except Exception:
@@ -809,6 +986,7 @@ class _QueueEditorPlaybackMenus:
         self._mini_last = None
         self._like_sig = None
         self._cover_key = None
+        self.p._lyr_mini = None
         win = self.dialog.getWindow()
         self.dialog.show()
         with tolerated():
@@ -818,20 +996,46 @@ class _QueueEditorPlaybackMenus:
         self.mini_run = self.Run(self._mini_tick)
         self._mini_update()
         self.handler.postDelayed(self.mini_run, 500)
+        with tolerated():
+            self._xmas_kick()
+        with tolerated():
+            self._pev_install()
         self.handler.postDelayed(self.Run(self._scroll_to_playing), 90)
         self.p._update_schedule()
+        with tolerated():
+            self._cta_arm()
+        self._restore_last_tab()
+        if self.tab == "lyrics":
+            with tolerated():
+                self._lyr_start()
 
     def _on_dismiss(self, *_):
+        if self.__dict__.pop("_over_full", False) and self._lyr_full:
+            self.handler.post(self.Run(self._lyr_full_queue_closed))
+            return
         self.drag = None
         self.ticking = False
         self.queue_data_token += 1
         self.queue_load_pending = False
         if getattr(self.p, "_editor", None) is self:
             self.p._editor = None
+        with tolerated():  # this sheet sat over the tab's Fullscreen page: hand control back to the tab
+            under = self.__dict__.pop("_under", None)
+            if under is not None and self.p._editor is None and under.dialog.isShowing():
+                self.p._editor = under
         with tolerated():
             if not self.tabmode and bool(self.p.get_setting("keep_sheet_alive", True)):
                 self.p._kept_editor = self
+                self.p._kept_t = time.monotonic()
         self._lyr_running = False
+        with tolerated():
+            self._xmas_stop()
+        with tolerated():
+            self._pev_remove()
+        with tolerated():
+            if time.monotonic() - self.__dict__.get("_fs_left", 0.0) > 1.5:  # not just the Fullscreen page closing
+                self.p._left_lyrics = self.tab == "lyrics"
+            self._lyr_mini_arm()
         for r in (self.tick_run, getattr(self, "mini_run", None), getattr(self, "lyr_run", None),
        getattr(self, "undo_action_run", None), getattr(self, "undo_expire_run", None)):
             if r is not None:
@@ -839,9 +1043,16 @@ class _QueueEditorPlaybackMenus:
                     self.handler.removeCallbacks(r)
         with tolerated():
             self._hide_undo()
+        with tolerated():
+            self._cta_teardown()
 
     def _sel_menu(self):
         n = len(self.sel)
+        if n == 1:
+            one = self._sel_items()
+            if len(one) == 1 and one[0] is not None:
+                self._track_menu(one[0], queue_row=True)
+                return
         all_on = n >= len(self.items)
         hero = [(strings("play_next"), lambda: self._sel_move("next"), False),
        (strings("move_to_end"), lambda: self._sel_move("end"), False),
@@ -857,20 +1068,15 @@ class _QueueEditorPlaybackMenus:
        download=self._sel_download, count=n,
        items=self._sel_items, cancel=self._sel_cancel)
 
-    def _open_menu(self):
-        from ..sheets import _ActionSheet
-        if self.tab == "lyrics":
-            self._lyr_menu()
-            return
-        if self.sel_mode:
-            self._sel_menu()
-            return
+    def _queue_menu_parts(self, full=False):
+        """(title, subtitle, options, quick row) of the queue menu; `full` leaves out what needs the main header."""
         lock_queue = bool(self.p.get_setting("lock_queue", False))
         quick = [
        (strings("add_to"), self._menu_add_current_queue, False, ("msg_add",)),
-       (strings("select_all"), self._menu_select_all, False),
-       (strings("clear_queue"), self._menu_clear, True, ("filled_clear", "msg_close")),
        ]
+        if not full:
+            quick.append((strings("select_all"), self._menu_select_all, False))
+        quick.append((strings("clear_queue"), self._menu_clear, True, ("filled_clear", "msg_close")))
         opts = [
        (strings("sort_tracks"), strings("sort_by_title_artist_duration_or"), False, self._queue_sort_menu),
        (strings("lock_queue"), strings("prevents_queue_regeneration_when_track_played"), False,
@@ -887,8 +1093,18 @@ class _QueueEditorPlaybackMenus:
        (strings("open_music_settings"), strings("configure_music"), False, self.p._open_plugin_settings),
        ]
         n = len(self.items)
-        _ActionSheet(self.p, self.act).show_sheet(
-       strings("queue"), self._lib_tracks_meta(n, self._lib_message_minutes(self.items)), opts, quick)
+        return strings("queue"), self._lib_tracks_meta(n, self._lib_message_minutes(self.items)), opts, quick
+
+    def _open_menu(self):
+        from ..sheets import _ActionSheet
+        if self.tab == "lyrics":
+            self._lyr_menu()
+            return
+        if self.sel_mode:
+            self._sel_menu()
+            return
+        title, sub, opts, quick = self._queue_menu_parts()
+        _ActionSheet(self.p, self.act).show_sheet(title, sub, opts, quick)
 
     def _prompt_text(self, title, initial, hint, on_save):
         act, dp, LP = self.act, self.dp, self.LP
@@ -1220,6 +1436,7 @@ class _QueueEditorPlaybackMenus:
         self.win_start = self.win_end = 0
         self.queue_lazy_ready = False
         if self._load() or self.tabmode:
+            self._patch_ok = True
             self._refresh()
         else:
             self.dialog.dismiss()
@@ -1287,6 +1504,36 @@ class _QueueEditorPlaybackMenus:
 
     UNDO_SECONDS = 5
 
+    def _bulletin_factory(self):
+        """Bulletins must live inside the sheet's own window while it is open, otherwise Telegram draws
+        them on the fragment underneath, hidden behind the sheet."""
+        BF = find_class("org.telegram.ui.Components.BulletinFactory")
+        if not self.tabmode:
+            with tolerated():
+                if bool(self.dialog.isShowing()) and self.stage is not None:
+                    return BF.of(self.stage, None)
+        return BF.of(get_last_fragment())
+
+    def _sheet_bulletin(self, text, kind="info"):
+        """Show a simple bulletin on top of the open sheet. False => caller falls back to the fragment path."""
+        if self.tabmode:
+            return False
+        try:
+            if not bool(self.dialog.isShowing()) or self.stage is None:
+                return False
+            f = find_class("org.telegram.ui.Components.BulletinFactory").of(self.stage, None)
+            text = str(text)
+            if kind == "error":
+                b = f.createErrorBulletin(text)
+            elif kind == "success":
+                b = f.createSuccessBulletin(text)
+            else:
+                b = f.createSimpleBulletin(int(find_class("org.telegram.messenger.R$raw").info), text)
+            b.show()
+            return True
+        except Exception:
+            return False
+
     def _start_undo(self, snap, text=strings("queue_shuffled"), restore=None, done_text=strings("shuffle_undone")):
         self._hide_undo()
         self.undo_restore = restore
@@ -1303,18 +1550,14 @@ class _QueueEditorPlaybackMenus:
         self.undo_action_run = self.Run(undo_action)
         self.undo_expire_run = self.Run(expire_action)
         try:
-            fragment = get_last_fragment()
-            factory_cls = find_class("org.telegram.ui.Components.BulletinFactory")
-            factory = factory_cls.of(fragment)
+            factory = self._bulletin_factory()
             bulletin = factory.createUndoBulletin(
           text, self.undo_action_run, self.undo_expire_run)
             self.undo_bulletin = bulletin
             bulletin.show()
         except Exception:
             try:
-                fragment = get_last_fragment()
-                factory_cls = find_class("org.telegram.ui.Components.BulletinFactory")
-                factory = factory_cls.of(fragment)
+                factory = self._bulletin_factory()
                 bulletin_cls = find_class("org.telegram.ui.Components.Bulletin")
                 duration = int(getattr(bulletin_cls, "DURATION_PROLONG", self.UNDO_SECONDS * 1000))
                 bulletin = factory.createSimpleBulletin(
@@ -1354,10 +1597,11 @@ class _QueueEditorPlaybackMenus:
             ok = False
         done_text = getattr(self, "undo_done_text", strings("shuffle_undone"))
         if ok:
-            try:
-                BulletinHelper.show_success(done_text, get_last_fragment())
-            except Exception:
-                self.p._bulletin(done_text)
+            if not self._sheet_bulletin(done_text, "success"):
+                try:
+                    BulletinHelper.show_success(done_text, get_last_fragment())
+                except Exception:
+                    self.p._bulletin(done_text)
         else:
             self.p._bulletin(strings("queue_changed_cant_undo"), error=True)
         if not restore:
@@ -1385,11 +1629,11 @@ class _QueueEditorPlaybackMenus:
     def _remove(self, m):
         if self._key(m) == self.playing_key:
             self.p._bulletin(strings("cant_remove_the_track_that_is"), error=True)
-            return
+            return False
         mc = self.p._get_mc()
         pl = self.p._get_playlist(mc) if mc is not None else None
         if pl is None:
-            return
+            return False
         y = int(self.scroll.getScrollY())
         ok = self.p._playlist_remove_by_id(mc, pl, m.getId(), m.getDialogId())
         self.p._resync_current(mc, pl)
@@ -1399,16 +1643,21 @@ class _QueueEditorPlaybackMenus:
             a = -1
         if not ok or a < 0:
             self._reload()
-            return
+            return bool(ok)
         self.items.pop(a)
         self.keys.pop(a)
+        self._rebuild_key_index()
         self.pl_size = int(pl.size())
+        if a < self.win_start:
+            self.win_start -= 1
         if a < self.win_end:
             self.win_end -= 1
         if not self.items:
             self.dialog.dismiss()
-            return
+            return True
+        self._patch_ok = True
         self._refresh(False, scroll_to=y)
+        return True
 
     def _start_drag(self, idx, row, v, raw) -> bool:
         if self.drag is not None or self.queue_load_pending or len(self.rows) < 2:

@@ -349,7 +349,9 @@ class _EqualizerSheet(_PlaybackSheet):
         hs.addView(strip)
         body.addView(hs, LP(-1, -2))
 
-        fx = (("eq_bass", strings("bass_boost")), ("eq_virt", strings("surround")), ("eq_loud", strings("loudness")))
+        fx = (("eq_bass", strings("bass_boost")), ("eq_virt", strings("surround")), ("eq_loud", strings("loudness")),
+              ("eq_rev", strings("reverb")), ("eq_dist", strings("distortion")),
+              ("eq_8d", strings("audio_8d")))
         Bitmap = jclass("android.graphics.Bitmap")
         Config = jclass("android.graphics.Bitmap$Config")
         Canvas = jclass("android.graphics.Canvas")
@@ -390,11 +392,16 @@ class _EqualizerSheet(_PlaybackSheet):
             cv.drawText(str(lv), KS / 2.0, KS / 2.0 + 22.0, tp)
             return bmp
 
-        krow = LL(act)
-        krow.setOrientation(0)
-        krow.setPadding(dp(8), dp(10), dp(8), dp(8))
-        krow.setBackground(self._group_bg(self.c_item, True, True))
-        for key, label in fx:
+        def new_krow():  # three knobs per row
+            r_ = LL(act)
+            r_.setOrientation(0)
+            r_.setPadding(dp(8), dp(10), dp(8), dp(8))
+            r_.setBackground(self._group_bg(self.c_item, True, True))
+            return r_
+        krows = [new_krow(), new_krow()]
+        krow = krows[0]
+        for i_fx, (key, label) in enumerate(fx):
+            krow = krows[i_fx // 3]
             cell = LL(act)
             cell.setOrientation(1)
             cell.setGravity(1)
@@ -440,7 +447,10 @@ class _EqualizerSheet(_PlaybackSheet):
         fl = LP(-1, -2)
         fl.setMargins(0, dp(16), 0, dp(6))
         body.addView(fx_lbl, fl)
-        body.addView(krow, gap_lp(False, 0))
+        body.addView(krows[0], gap_lp(False, 0))
+        for _ in range(3 * len(krows) - len(fx)):  # keep the last row's knobs the same width as above
+            krows[-1].addView(_cls("android.view.View")(act), LP(0, 1, 1.0))
+        body.addView(krows[1], gap_lp(False, 8))
 
         def action_row(label, glyphs, color):
             r_ = LL(act)
@@ -571,7 +581,7 @@ class _EqualizerSheet(_PlaybackSheet):
                 root.animate().translationY(0.0).setDuration(180).start()
         def sd_skip(ev):
             rx, ry = float(ev.getRawX()), float(ev.getRawY())
-            return any(_hit(v, rx, ry) for v in (curve_iv, krow))
+            return any(_hit(v, rx, ry) for v in (curve_iv, *krows))
         self._sd_skip = sd_skip
         _attach_sheet_drag(
        self, dlg, lambda: [sv], lambda: 0, lambda: True,
