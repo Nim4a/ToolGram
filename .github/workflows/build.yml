@@ -48,16 +48,50 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0 build-tools;36.1.0 ndk;27.2.12479018 ndk;29.0.14206865 cmake;3.22.1'
 
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
       # The repo pins Gradle 9.9.2 through its own wrapper (AGP 9.5.2 needs 9.x).
+      # Prepend GCS Maven Central mirror & retry transient HTTP 429s from repo.maven.apache.org.
       - name: Build afat release APK
         run: |
           chmod +x gradlew
-          ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon \
-            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" \
-            -Dorg.gradle.workers.max=2 > build.log 2>&1
-          rc=$?
+          cat > /tmp/init-ci-mirrors.gradle << 'EOF'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+              }
+              settings.dependencyResolutionManagement.repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+              }
+          }
+          gradle.beforeProject { proj ->
+              proj.buildscript.repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+              }
+          }
+          EOF
+          rc=1
+          for attempt in 1 2 3; do
+            echo "=== Gradle attempt $attempt ==="
+            ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon \
+              --init-script /tmp/init-ci-mirrors.gradle \
+              -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" \
+              -Dorg.gradle.workers.max=2 > build.log 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if grep -q "429" build.log && [ "$attempt" -lt 3 ]; then
+              echo "HTTP 429 rate-limit hit; retrying after 30s..."
+              sleep 30
+              continue
+            fi
+            break
+          done
           echo "=== gradle exit=$rc ==="
-          tail -60 build.log
+          tail -80 build.log
           exit $rc
 
       - name: Upload APK
